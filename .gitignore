@@ -1,0 +1,14 @@
+# Keil MDK build output and listings
+/Output/
+/Listing/
+
+# Per-user uVision window layouts
+*.uvguix.*
+*.uvgui.*
+
+# Editor backups and local OS metadata
+*.[Bb][Aa][Kk]
+*~
+*.swp
+Thumbs.db
+.DS_Store

@@ -42,6 +42,7 @@
 "..\..\output\stm32f4xx_it.o"
 "..\..\output\netconf.o"
 "..\..\output\servo_control.o"
+"..\..\output\profile4.o"
 "..\..\output\bsp_led.o"
 "..\..\output\bsp_systick.o"
 "..\..\output\bsp_debug_usart.o"

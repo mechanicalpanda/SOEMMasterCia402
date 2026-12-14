@@ -787,6 +787,16 @@
               <FileType>5</FileType>
               <FilePath>..\..\USER\servo_control.h</FilePath>
             </File>
+            <File>
+              <FileName>profile4.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\..\USER\profile4.c</FilePath>
+            </File>
+            <File>
+              <FileName>profile4.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\..\USER\profile4.h</FilePath>
+            </File>
           </Files>
         </Group>
         <Group>
@@ -831,6 +841,11 @@
               <FileName>必读说明.txt</FileName>
               <FileType>5</FileType>
               <FilePath>..\..\必读说明.txt</FilePath>
+            </File>
+            <File>
+              <FileName>Introduce.txt</FileName>
+              <FileType>5</FileType>
+              <FilePath>.\Introduce.txt</FilePath>
             </File>
           </Files>
         </Group>

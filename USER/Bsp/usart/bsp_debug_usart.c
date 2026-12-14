@@ -154,7 +154,7 @@ void External_USART3_Config(void)
   GPIO_Init(GPIOD, &gpio);
 
   USART_StructInit(&usart);
-  usart.USART_BaudRate = 115200;
+  usart.USART_BaudRate = 2000000U;
   usart.USART_Mode = USART_Mode_Rx | USART_Mode_Tx;
   USART_Init(USART3, &usart);
   USART_Cmd(USART3, ENABLE);

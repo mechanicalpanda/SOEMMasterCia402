@@ -44,7 +44,7 @@ static void TIM3_Config(uint16_t period,uint16_t prescaler);
 /* Private functions ---------------------------------------------------------*/
 
 #define EC_TIMEOUTMON 500
-#define SYNC0TIME 8000
+#define SYNC0TIME SERVO_PERIOD_US
 
 //#define TRUE                1
 //#define FALSE               0
@@ -120,6 +120,121 @@ PDO_Input *inputs1;
 //int cmdpos_raw;
 /* Servo control object */
 static ServoAxis axis1;
+static ServoMove move1 = {0.75f, 3.0f, 30.0f, 300.0f};
+/* RAM trace. Only the main PDO loop writes records. */
+#define TRACE_N 512U
+
+typedef struct
+{
+    uint32_t ms;
+    int32_t tp, ap, diff, vel, goal;
+    int32_t plan_mrpm;
+    int wkc_rx;
+    uint16_t cw, sw, next_cw;
+    uint8_t valid, mode, step_before, step_after;
+    uint8_t busy_before, busy_after, done, axis_err, move_err;
+} TraceRow;
+
+static TraceRow trace_buf[TRACE_N];
+static volatile TraceRow trace_last;
+static volatile unsigned trace_count, trace_wr;
+static volatile uint8_t trace_frozen, trace_dump, trace_clear;
+static unsigned trace_rd, trace_left, trace_div;
+
+static void Trace_Begin(void)
+{
+    TraceRow *r;
+
+    /* Clear only when idle. No RAM wipe or blocking UART transfer. */
+    if (trace_clear)
+    {
+        trace_clear = 0;
+        if (!move1.busy && !move1.request)
+        {
+            trace_frozen = 0;
+            trace_count = trace_wr = 0;
+            trace_left = trace_dump = 0;
+        }
+    }
+    if (trace_frozen)
+        return;
+
+    r = &trace_buf[trace_wr];
+    r->ms = LocalTime;
+    r->tp = outputs1->TargetPos;
+    r->plan_mrpm = outputs1->TargetVelocity; /* Actual CSP command sent this cycle. */
+    r->cw = outputs1->ControlWord;
+    r->step_before = (uint8_t)axis1.step;
+    r->busy_before = move1.busy;
+}
+
+/* Call after ecat_app. One CSV row every three idle PDO cycles. */
+static void Trace_End(int rx)
+{
+    TraceRow *r;
+    int64_t d;
+
+    if (!trace_frozen)
+    {
+        trace_dump = 0;
+        r = &trace_buf[trace_wr];
+        r->wkc_rx = rx;
+        r->valid = (rx == expectedWKC);
+        r->ap = r->valid ? inputs1->CurrentPosition : 0;
+        r->vel = r->valid ? inputs1->CurrentVelocity : 0;
+        r->sw = r->valid ? inputs1->StatusWord : 0;
+        r->mode = r->valid ? inputs1->CurrentMode : 0;
+        d = r->valid ? (int64_t)r->tp - r->ap : 0;
+        r->diff = d > INT32_MAX ? INT32_MAX :
+                  d < INT32_MIN ? INT32_MIN : (int32_t)d;
+        r->goal = move1.goal;
+        r->next_cw = outputs1->ControlWord;
+        r->step_after = (uint8_t)axis1.step;
+        r->busy_after = move1.busy;
+        r->done = move1.done;
+        r->axis_err = (uint8_t)axis1.error;
+        r->move_err = move1.error;
+
+        trace_wr = (trace_wr + 1U) % TRACE_N;
+        if (trace_count < TRACE_N)
+            ++trace_count;
+
+        /* End of an accepted move: fault, cancellation or success. */
+        if (r->busy_before && !r->busy_after)
+        {
+            trace_last = *r;
+            trace_frozen = 1;
+        }
+        return;
+    }
+
+    if (move1.busy || move1.request)
+        return;
+    if (trace_dump)
+    {
+        trace_dump = 0;
+        trace_left = trace_count;
+        trace_rd = (trace_wr + TRACE_N - trace_count) % TRACE_N;
+        trace_div = 0;
+        printf("TR,ms,tp,ap,diff,vel,goal,wkc,valid,sw,cw,nextCW,mode,step0,step1,busy0,busy1,done,axisErr,moveErr,plan_mrpm\r\n");
+        return;
+    }
+    if (!trace_left || ++trace_div < 3U)
+        return;
+    trace_div = 0;
+    r = &trace_buf[trace_rd];
+    printf("TR,%lu,%ld,%ld,%ld,%ld,%ld,%d,%u,%04X,%04X,%04X,%u,%u,%u,%u,%u,%u,%u,%u,%ld\r\n",
+           (unsigned long)r->ms, (long)r->tp, (long)r->ap,
+           (long)r->diff, (long)r->vel, (long)r->goal,
+           r->wkc_rx, (unsigned)r->valid, (unsigned)r->sw,
+           (unsigned)r->cw, (unsigned)r->next_cw, (unsigned)r->mode,
+           (unsigned)r->step_before, (unsigned)r->step_after,
+           (unsigned)r->busy_before, (unsigned)r->busy_after,
+           (unsigned)r->done, (unsigned)r->axis_err, (unsigned)r->move_err,
+           (long)r->plan_mrpm);
+    trace_rd = (trace_rd + 1U) % TRACE_N;
+    --trace_left;
+}
 
 /* Motor enable request */
 volatile uint8 motor_enable = 0;
@@ -341,89 +456,6 @@ static void FaultService(uint16 slave,
     }
 }
 
-//int Servosetup(uint16 slave)
-//{	
-//	  int retval;
-//    uint16 u16val;
-//    uint8  u8val;
-//    uint32 u32val;
-//    retval = 0;
-
-//    u8val = 0;
-//    retval += ec_SDOwrite(slave, 0x1c12, 0x00, FALSE, sizeof(u8val), &u8val, EC_TIMEOUTRXM);
-//    u16val = 0x1600;	
-//    retval += ec_SDOwrite(slave, 0x1c12, 0x01, FALSE, sizeof(u16val), &u16val, EC_TIMEOUTRXM);
-//    u8val = 1;
-//    retval += ec_SDOwrite(slave, 0x1c12, 0x00, FALSE, sizeof(u8val), &u8val, EC_TIMEOUTRXM);
-
-//	
-//	  u8val = 0;
-//    retval += ec_SDOwrite(slave, 0x1600, 0x00, FALSE, sizeof(u8val), &u8val, EC_TIMEOUTRXM);
-//	  u32val = 0x60400010;	///ControlWord
-//    retval += ec_SDOwrite(slave, 0x1600, 0x01, FALSE, sizeof(u32val), &u32val, EC_TIMEOUTRXM);
-//		u32val = 0x607A0020;	///TargetPos
-//    retval += ec_SDOwrite(slave, 0x1600, 0x02, FALSE, sizeof(u32val), &u32val, EC_TIMEOUTRXM);
-//		u32val = 0x60FF0020;	///TargetVelocity
-//    retval += ec_SDOwrite(slave, 0x1600, 0x03, FALSE, sizeof(u32val), &u32val, EC_TIMEOUTRXM);
-//		u32val = 0x60600008;	///ModeOfOperation
-//    retval += ec_SDOwrite(slave, 0x1600, 0x04, FALSE, sizeof(u32val), &u32val, EC_TIMEOUTRXM);
-//		u32val = 0x00000008;	
-//    retval += ec_SDOwrite(slave, 0x1600, 0x05, FALSE, sizeof(u32val), &u32val, EC_TIMEOUTRXM);	
-//		u8val = 5;
-//    retval += ec_SDOwrite(slave, 0x1600, 0x00, FALSE, sizeof(u8val), &u8val, EC_TIMEOUTRXM);
-//		
-//		
-//    u8val = 0;
-//    retval += ec_SDOwrite(slave, 0x1c13, 0x00, FALSE, sizeof(u8val), &u8val, EC_TIMEOUTRXM);
-//    u16val = 0x1a00;
-//    retval += ec_SDOwrite(slave, 0x1c13, 0x01, FALSE, sizeof(u16val), &u16val, EC_TIMEOUTRXM);
-//    u8val = 1;
-//    retval += ec_SDOwrite(slave, 0x1c13, 0x00, FALSE, sizeof(u8val), &u8val, EC_TIMEOUTRXM);
-//	  
-//		u8val = 0;
-//    retval += ec_SDOwrite(slave, 0x1a00, 0x00, FALSE, sizeof(u8val), &u8val, EC_TIMEOUTRXM);
-//	  u32val = 0x60410010;	////Status Word
-//    retval += ec_SDOwrite(slave, 0x1a00, 0x01, FALSE, sizeof(u32val), &u32val, EC_TIMEOUTRXM);
-//		u32val = 0x60640020;	///ActualPosition
-//    retval += ec_SDOwrite(slave, 0x1a00, 0x02, FALSE, sizeof(u32val), &u32val, EC_TIMEOUTRXM);
-//		u32val = 0x606C0020;	///ActualVelocity
-//    retval += ec_SDOwrite(slave, 0x1a00, 0x03, FALSE, sizeof(u32val), &u32val, EC_TIMEOUTRXM);
-//	 	u32val = 0x60610008;	//ModeOfOperationDisplay
-//    retval += ec_SDOwrite(slave, 0x1a00, 0x04, FALSE, sizeof(u32val), &u32val, EC_TIMEOUTRXM);
-//		u32val = 0x00000008;	///
-//    retval += ec_SDOwrite(slave, 0x1a00, 0x05, FALSE, sizeof(u32val), &u32val, EC_TIMEOUTRXM);		
-////		u32val = 0x00000008;	
-////    retval += ec_SDOwrite(slave, 0x1a00, 0x06, FALSE, sizeof(u32val), &u32val, EC_TIMEOUTRXM);		
-//		u8val = 5;
-//    retval += ec_SDOwrite(slave, 0x1a00, 0x00, FALSE, sizeof(u8val), &u8val, EC_TIMEOUTRXM);
-//		
-//    return 1;
-//}
-
-//int Servosetup(uint16 slave)
-//{	
-//	  int retval;
-//    uint16 u16val;
-//    uint8  u8val;
-
-//    retval = 0;
-
-//    u8val = 0;
-//    retval += ec_SDOwrite(slave, 0x1c12, 0x00, FALSE, sizeof(u8val), &u8val, EC_TIMEOUTRXM);
-//    u16val = 0x1601;
-//    retval += ec_SDOwrite(slave, 0x1c12, 0x01, FALSE, sizeof(u16val), &u16val, EC_TIMEOUTRXM);
-//    u8val = 1;
-//    retval += ec_SDOwrite(slave, 0x1c12, 0x00, FALSE, sizeof(u8val), &u8val, EC_TIMEOUTRXM);
-
-//    u8val = 0;
-//    retval += ec_SDOwrite(slave, 0x1c13, 0x00, FALSE, sizeof(u8val), &u8val, EC_TIMEOUTRXM);
-//    u16val = 0x1a01;
-//    retval += ec_SDOwrite(slave, 0x1c13, 0x01, FALSE, sizeof(u16val), &u16val, EC_TIMEOUTRXM);
-//    u8val = 1;
-//    retval += ec_SDOwrite(slave, 0x1c13, 0x00, FALSE, sizeof(u8val), &u8val, EC_TIMEOUTRXM);
-
-//    return 1;
-//}
 
 /* CSP + CSV combined PDO module */
 #define SERVO_COMBINED_MODULE_ID    0x00119800UL
@@ -552,71 +584,6 @@ int Servosetup(uint16 slave)
     return 1;
 }
 
-//void ecat_app(void){
-
-//	static s16 i = 0;
-//	static u8 flag=0;
-//	u8 wkc;
-//	
-//			wkc=ec_receive_processdata(EC_TIMEOUTRET);
-//			//printf("%d ",wkc);
-//			cur_status = inputs1->StatusWord;//0x6041
-//			
-//			switch(startup_step)
-//			{
-//				case 1:
-//				  outputs1->ControlWord = 0x06;//0x6040
-//				  if((cur_status==0x0631)||(cur_status==0x0231)||(cur_status==0x0221)||(cur_status==0x1221))
-//						 startup_step=2;
-//				  //printf("0x06\n");
-//				break;
-//			  case 2:
-//					outputs1->ControlWord = 0x07;
-//					if((cur_status==0x633)||(cur_status==0x0233)||(cur_status==0x0223)||(cur_status==0x1223))
-//						 startup_step=3;
-//////					printf("0x07\n");
-//				case 3:
-//					outputs1->ControlWord = 0x0f;
-//					if((cur_status==0x1637)||(cur_status==0x1633)||(cur_status==0x1237))
-//				 	//if((cur_status==0x1637)||(cur_status==0x1633))
-//						 startup_step=4;
-//				case 4:
-//					 outputs1->ControlWord = 0x1f;	
-//					 if(flag==0){
-//						 i++;	
-//						 outputs1->TargetVelocity=3600;
-//						 outputs1->TargetPos = i*10;//* outputs1->TargetVelocity * SYNC0TIME /1000000;
-//						 if(outputs1->TargetPos>36000){
-//								outputs1->TargetPos=36000;
-//								flag=1;
-//							}
-//						}
-//						else {
-//						 i--;	
-//						 if(i==0){
-//								i=0;
-//								flag=0;
-//						 }
-//						 outputs1->TargetVelocity=3600;
-//						 outputs1->TargetPos = i*10;//* outputs1->TargetVelocity * SYNC0TIME /1000000;
-//					 }						 
-//				   //outputs1->TargetPos = cur_pos;//0x607A	
-//				break;
-//				default :
-//					startup_step=1;
-//				  outputs1->ControlWord = 0x03;//0x6040
-//				break;
-//			}
-//		
-////	 outputs1->TargetPos = 36000;
-////	 outputs1->TargetVelocity = 3600;
-//		
-//	 outputs1->TargetMode = 0x8;
-////		if(i>=500) i = 0;
-//	 ec_send_processdata();	
-//		ec_pdo_outframe();
-//	
-//}
 /**
  * @brief Update servo commands for next PDO cycle.
  *
@@ -626,6 +593,8 @@ int Servosetup(uint16 slave)
  */
 static void ecat_app(int valid)
 {
+    /* Update CiA402 state machine */
+
     if (!Servo_Update(&axis1,
                       motor_enable == 1U,
                       valid,
@@ -637,17 +606,34 @@ static void ecat_app(int valid)
         motor_enable = 0;
     }
 
+    /* Update position command */
+
+    Servo_MoveUpdate(&axis1,
+                     &move1,
+                     valid ? inputs1->CurrentPosition : 0,
+                     LocalTime);
+
+    /* Check motion error */
+
+    if (axis1.step == SERVO_OFF)
+    {
+        motor_enable = 0;
+    }
+
     /* Update control word */
+
     outputs1->ControlWord = axis1.control;
 
     /* Update target position */
+
     outputs1->TargetPos = axis1.target;
 
     /* Select CSP mode */
+
     outputs1->TargetMode = SERVO_CSP;
 
-    /* Clear velocity command */
-    outputs1->TargetVelocity = 0;
+    /* Combined PDO: 0x60FF is signed milli-RPM only in CSP. */
+    outputs1->TargetVelocity = Servo_CspFeedforwardMrpm(&axis1, &move1);
 }
 //simpletest()
 //    │
@@ -685,215 +671,6 @@ static void ecat_app(int valid)
 //    │
 //    └── 每8ms交换一次PDO
 //        每秒打印一次反馈信息
-
-///* 本例程先建立 EtherCAT 过程数据通信，再通过 TIM3 周期收发 PDO。ifname 传给 SOEM 网口初始化函数。 */
-//void simpletest(char *ifname)
-//{
-//	/* i 用于遍历或计数，slc 是从站序号。j、wkc_count 和 chk 保留自例程，其中循环条件未使用 chk。 */
-//	int i, j, wkc_count, chk, slc;
-//	/* cnt 用于遍历实际从站。从站序号从 1 开始，ec_slave[0] 保存汇总信息。 */
-//	int cnt = 1;
-//	/* 复位例程的输出格式标志和 OP 运行标志。 */
-//	needlf = FALSE;
-//	inOP = FALSE;
-//	/* 保存由 SYNC0TIME 换算出的周期值，本函数后续没有使用这个局部变量。 */
-//	int64 cycletime;
-//	
-//	/* 打印启动信息。dorun 清零后，TIM3 中断走初始化阶段的 PDO 发送分支。 */
-//	printf("Starting simple test\n \r");
-//  dorun = 0;
-//	/* 调用 ec_init() 初始化 SOEM 的底层收发接口。成功后继续扫描。 */
-//	/* initialise SOEM, bind socket to ifname */
-//	if (ec_init(ifname))
-//	{   
-//		printf("ec_init on %s succeeded.\n \r",ifname);		 
-//		
-//		/* 扫描从站并初始化站地址、邮箱等。TRUE 允许 SOEM 尝试使用其静态配置表。 */
-//		/* find and auto-config slaves */
-//		if ( ec_config_init(TRUE) > 0 )
-//		{
-//			/* ec_slavecount 是本次扫描发现的实际从站数量。 */
-//			printf("%d slaves found and configured.\n \r",ec_slavecount);
-//			
-//			/* 对发现的每个从站注册 PREOP 到 SAFEOP 的配置回调。 */
-//			if((ec_slavecount >= 1))
-//			{
-//					for(slc = 1; slc <= ec_slavecount; slc++)
-//					{									
-//							/* 打印从站名称和序号。ec_config_map() 在建表前通过该回调写入伺服 PDO 配置。 */
-//							printf("Found %s at position %d\n", ec_slave[slc].name, slc);
-//							ec_slave[slc].PO2SOconfig = &Servosetup;
-//					}
-//			}
-
-//			 /* 建立过程数据 IOmap、配置从站 PDO 通道，再按映射总长度创建 3 项发送队列。 */
-//			 ec_set_pdo_queue(ec_config_map(&IOmap),3);
-//			 /* 配置分布式时钟 DC，建立参考时钟及链路延时信息。 */
-//			 ec_configdc(); //DC时钟配置
-//			 /* 仅为从站 1 启用 SYNC0。周期和相移参数都以 ns 传入，250000 ns 等于 250 us。 */
-//			 //ec_dcsync0(1, TRUE, SYNC0TIME, 250000); // SYNC0 on slave 1
-//			 ec_dcsync0(1, TRUE, SYNC0TIME*1000U, 250000); // SYNC0 on slave 1
-///* 以下调用是给从站 2 至 4 启用 SYNC0 的预留示例，当前均为注释。 */
-////				 ec_dcsync0(2, TRUE, SYNC0TIME, 250000); // SYNC0 on slave 1 
-////				 ec_dcsync0(3, TRUE, SYNC0TIME, 250000); // SYNC0 on slave 1
-////				 ec_dcsync0(4, TRUE, SYNC0TIME, 250000); // SYNC0 on slave 1 	
-// 
-//			/* 映射过程已请求 SAFEOP。检查全组状态，等待时间为 EC_TIMEOUTSTATE 的 4 倍。 */
-//			printf("Slaves mapped, state to SAFE_OP.\n \r");
-//			/* wait for all slaves to reach SAFE_OP state */
-//			/* 此处忽略 ec_statecheck() 的返回值，随后再读取各站状态供诊断。 */
-//			ec_statecheck(0, EC_STATE_SAFE_OP,  EC_TIMEOUTSTATE * 4);
-//			
-//			/* 更新 ec_slave[] 的状态记录，分别打印全组和第一个从站的状态。 */
-//			/* read indevidual slave state and store in ec_slave[] */
-//			ec_readstate();
-//						
-//			printf("Slave 0 State=0x%04x\r\n",ec_slave[0].state);
-//		  printf("Slave 1 State=0x%04x\r\n",ec_slave[1].state);			
-//						
-//			/* 逐个打印从站名称、PDO 输入输出位数、AL 状态、传播延时和 DC 能力。 */
-//			for(cnt = 1; cnt <= ec_slavecount ; cnt++)
-//			{
-//				printf("Slave:%d Name:%s Output size:%3dbits Input size:%3dbits State:%2d delay:%d.%d\n \r",cnt, ec_slave[cnt].name, ec_slave[cnt].Obits, ec_slave[cnt].Ibits, ec_slave[cnt].state, (int)ec_slave[cnt].pdelay, ec_slave[cnt].hasdc);
-//			}
-//			
-//			/* 取得主站输出的汇总字节数。若只有不足一字节的位数据，则按 1 字节显示，上限取 30。 */
-//			oloop = ec_slave[0].Obytes;//主站传给从站的字节数，对于SSC-IO：2
-//			if ((oloop == 0) && (ec_slave[0].Obits > 0)) 
-//				oloop = 1;
-//			if (oloop > 30) 
-//				oloop = 30;
-//			
-//			/* 对主站输入做同样的长度处理。oloop 和 iloop 供日志查看，不改变实际 PDO 映射长度。 */
-//			iloop = ec_slave[0].Ibytes;//从站传给主站的字节数，对于SSC-IO：6		
-//			if ((iloop == 0) && (ec_slave[0].Ibits > 0)) 
-//				iloop = 1;
-//			if (iloop > 30) 
-//				iloop = 30;
-//			
-//			/* 打印 PDO 输入输出长度和 SOEM 生成的逻辑数据分段信息。 */
-//			printf("oloop:%d iloop:%d\n\r",oloop,iloop);			
-//			printf("segments : %d : %d %d %d %d\n \r",ec_group[0].nsegments ,ec_group[0].IOsegment[0],ec_group[0].IOsegment[1],ec_group[0].IOsegment[2],ec_group[0].IOsegment[3]);
-//			printf("Request operational state for all slaves\n \r");
-//			
-//			/* 计算正常周期帧的预期工作计数器。输出贡献乘 2，输入贡献乘 1。 */
-//			expectedWKC = (ec_group[0].outputsWKC * 2) + ec_group[0].inputsWKC;
-//			
-//			printf("Calculated workcounter %d\n \r", expectedWKC);
-//			
-//			/* 将全组的目标状态设为 OP。下面先提交一轮过程数据收发，再发送 OP 状态请求。 */
-//			ec_slave[0].state = EC_STATE_OPERATIONAL;
-//			/* send one valid process data to make outputs in slaves happy*/
-//			/* 此移植版由 TIM3 发送路径负责刷出排队的 PDO 帧。 */
-//			ec_send_processdata();
-//			ec_receive_processdata(EC_TIMEOUTRET);
-//			/* 把 ec_slave[0].state 中的 OP 请求写到总线。参数 0 表示作用于全组。 */
-//			/* request OP state for all slaves */
-//			ec_writestate(0);
-//			/* chk 在这里赋值，但实际等待循环没有用它限制次数。 */
-//			chk = 40;
-//			/* 反复接收 PDO，检查全组和从站 1。每次状态检查使用 50000 us 超时，外层没有总超时。 */
-//			/* wait for all slaves to reach OP state */
-//			do{
-//				ec_receive_processdata(EC_TIMEOUTRET);
-//				ec_statecheck(0, EC_STATE_OPERATIONAL, 50000);
-//				ec_statecheck(1, EC_STATE_OPERATIONAL, 50000);
-//				printf("-%d %d-",ec_slave[0].state,ec_slave[1].state);
-//			/* 只有全组和从站 1 都进入 OP 才离开循环。 */
-//			}while ( (ec_slave[0].state != EC_STATE_OPERATIONAL)||(ec_slave[1].state != EC_STATE_OPERATIONAL));
-//			
-//			/* 打印等待结束后的全组和从站 1 状态。 */
-//			printf("\r\n%d %d\r\n",ec_slave[0].state,ec_slave[1].state);
-//			
-//			/* 进入 OP 后设置 inOP 和 dorun，使 TIM3 转到电机应用的周期处理分支。 */
-//			if (ec_slave[0].state == EC_STATE_OPERATIONAL )
-//			{
-//				/* pos 和 len 是预留变量，本函数未使用。 */
-//				int pos = 0;
-//				int len = 0;
-//				printf("Operational state reached for all slaves.\n \r");
-//				wkc_count = 0;
-//				inOP = TRUE;
-//				 dorun = 1;
-//				
-//				/* 把第一个从站的 PDO 内存解释为应用结构体，供周期程序读取反馈和写入指令。 */
-//				outputs1 = (PDO_Output *)ec_slave[1].outputs;
-//        inputs1  = (PDO_Input *)ec_slave[1].inputs;
-//				
-//				/* 正常运行的循环位于本函数下方。电机控制及 PDO 收发由 TIM3 中断调用 ecat_app()。 */
-//				/* cyclic loop */
-//			}
-//			/* 此分支设计为处理未进入 OP 的情况。上面的等待循环退出时已要求进入 OP，因此通常走不到这里。 */
-//			else
-//			{
-//				printf("Not all slaves reached operational state.\n \r");
-//				/* 刷新各站状态，逐个打印未进入 OP 的从站和对应 AL 错误码。 */
-//				ec_readstate();
-//				for(i = 1; i<=ec_slavecount ; i++)
-//				{
-//					if(ec_slave[i].state != EC_STATE_OPERATIONAL)
-//					{
-//						printf("Slave %d State=0x%2.2x StatusCode=0x%4.4x : %s\n \r",i, ec_slave[i].state, ec_slave[i].ALstatuscode, ec_ALstatuscode2string(ec_slave[i].ALstatuscode));
-//					}
-//				}
-//				/* 请求全组回到 INIT，再关闭 SOEM 网口接口。 */
-//				printf("\nRequest init state for all slaves\n \r");
-//				ec_slave[0].state = EC_STATE_INIT;
-//				/* request INIT state for all slaves */
-//				ec_writestate(0);
-//				printf("End simple test, close socket\n \r");
-//        /* stop SOEM, close socket */
-//        ec_close();
-//			}           
-//		}
-//		/* 扫描失败或没有发现从站时打印提示，之后仍会进入下方的主循环。 */
-//		else
-//		{
-//			printf("No slaves found!\n \r");
-//		}
-//	}
-//	/* 底层收发接口初始化失败时打印提示，之后仍会进入下方的主循环。 */
-//	else
-//	{
-//		printf("No socket connection on %s\nExcecute as root\n \r",ifname);
-//	}  
-//	
-//	 /* 将周期乘以 1000 保存到局部变量，并清零循环计数。 */
-//	 cycletime = SYNC0TIME * 1000;
-//	 i=0;
-//			
-//	/* 前台循环消费 TIM3 设置的节拍标志，用于串口观察。 */
-//	while(1)
-//	{	
-//		//void *ptr ;
-//		/* dorun 大于 0 时，只在检测到一个 PDO 节拍后打印一次反馈。 */
-//		if (dorun>0)
-//		{
-//			if(pdoTimeFlag == 1)
-//			{
-//				/* 清掉已处理的标志并累加日志周期计数。这个标志只记录是否有待处理的节拍。 */
-//				pdoTimeFlag = 0;
-//				i++;
-//				/* 打印从站 1 的状态字、实际位置、实际速度、模式显示，以及全局 wkc 变量。 */
-//				printf("state:%d; StatusWord:%x, CurrentPosition:%x,CurrentVelocity:%x,CurrentMode:%x\r\n",ec_slave[1].state,inputs1->StatusWord,inputs1->CurrentPosition,inputs1->CurrentVelocity,inputs1->CurrentMode);
-//				printf("%d %d\r\n",wkc,ec_slave[1].state);
-//			}
-//		}
-//		/* dorun 为 0 时，请求全组回到 INIT，再调用 ec_close()。 */
-//		else
-//		{
-//			printf("\nRequest init state for all slaves\n \r");
-//			ec_slave[0].state = EC_STATE_INIT;
-//			/* request INIT state for all slaves */
-//			ec_writestate(0);
-//			printf("End simple test, close socket\n \r");
-//			/* stop SOEM, close socket */
-//			ec_close();
-//		/* 循环继续运行。dorun 如果一直为 0，下一轮会再次执行这个分支。 */
-//		}
-//	}	
-//	
-//}   
    
 /**
  * @brief  Initialize SOEM and test cyclic CSP PDO communication.
@@ -1150,72 +927,7 @@ void simpletest(char *ifname)
     printf("OP successful\r\n");
     printf("========== PDO RUNNING ==========\r\n");
 
-    /*--------------------------------------------------
-      Step 12: Cyclic PDO communication
-    --------------------------------------------------*/
 
-//    print_count = 0;
-//    bad_wkc_count = 0;
-
-//    pdoTimeFlag = 0;
-
-//    while (1)
-//    {
-//        if (pdoTimeFlag == 0)
-//            continue;
-
-//        pdoTimeFlag = 0;
-
-//        /* Keep motor disabled during communication test */
-
-//        outputs1->ControlWord    = 0x0000;
-//        outputs1->TargetMode     = 8;
-//        outputs1->TargetVelocity = 0;
-
-//        /* Send PDO */
-
-//        ec_send_processdata();
-//        ec_pdo_outframe();
-
-//        /* Receive PDO */
-
-//        wkc = ec_receive_processdata(EC_TIMEOUTRET);
-
-//        if (wkc == expectedWKC)
-//        {
-//            /* Follow actual position before enabling CSP */
-//            outputs1->TargetPos = inputs1->CurrentPosition;
-//        }
-//        else
-//        {
-//            bad_wkc_count++;
-//        }
-//        /* Print feedback once per second */
-
-//        print_count++;
-
-//        if (print_count >= (1000000U / SYNC0TIME))
-//        {
-//            print_count = 0;
-
-//            if (wkc == expectedWKC)
-//            {
-//                printf("WKC=%d/%d SW=0x%04X "
-//                       "Pos=%ld Vel=%ld Mode=%u Err=%d\r\n",
-//                       wkc,
-//                       expectedWKC,
-//                       (unsigned)inputs1->StatusWord,
-//                       (long)inputs1->CurrentPosition,
-//                       (long)inputs1->CurrentVelocity,
-//                       (unsigned)inputs1->CurrentMode,
-//                       bad_wkc_count);
-//            }
-//            else
-//            {
-//                printf("PDO error: WKC=%d/%d Err=%d\r\n", wkc, expectedWKC, bad_wkc_count);
-//            }
-//        }
-//    }
 /*--------------------------------------------------
   Step 12: Cyclic PDO communication
 --------------------------------------------------*/
@@ -1252,11 +964,30 @@ void simpletest(char *ifname)
 
         /* Apply disable request immediately */
 
-        if (motor_enable != 1U)
-            outputs1->ControlWord = 0;
+      /* Keep motor disabled during fault reset */
+
+			if (reset_phase != RESET_IDLE)
+					motor_enable = 0;
+
+			/* Disable motor */
+
+			if (motor_enable != 1U)
+            {
+                outputs1->ControlWord = 0;
+                outputs1->TargetVelocity = 0;
+            }
+
+			/* Send fault reset pulse */
+
+			if (reset_phase == RESET_HIGH &&
+					(uint32)(LocalTime - reset_started_ms) < 1000U)
+			{
+					outputs1->ControlWord = 0x0080U;
+			}
 
         /* Send PDO */
-
+        Trace_Begin();
+			
         ec_send_processdata();
 
         ec_pdo_outframe();
@@ -1272,10 +1003,15 @@ void simpletest(char *ifname)
             bad_wkc_count++;
         }
 
-        /* Update servo state machine */
+       /* Process drive fault */
 
-        ecat_app(wkc == expectedWKC);
+				FaultService(slave,wkc == expectedWKC,outputs1->ControlWord);
 
+				/* Update servo state machine */
+
+				ecat_app(wkc == expectedWKC);
+				
+        Trace_End(wkc);
         /* Print feedback once per second */
 
         print_count++;
@@ -1295,14 +1031,14 @@ void simpletest(char *ifname)
                        "Vel=%ld "
                        "Mode=%u "
                        "Err=%u "
-                       "Bad=%d\r\n",
+                       "Bad=%d Goal=%ld Busy=%u Done=%u MoveErr=%u Lim=0x%02X PeakStep=%lu TimeoutMs=%lu\r\n",
 
                        wkc,
                        expectedWKC,
 
                        (unsigned)axis1.step,
 
-                       (unsigned)axis1.control,
+                      (unsigned)((reset_phase == RESET_HIGH)? 0x0080U : axis1.control),
 
                        (unsigned)inputs1->StatusWord,
 
@@ -1316,7 +1052,18 @@ void simpletest(char *ifname)
 
                        (unsigned)axis1.error,
 
-                       bad_wkc_count);
+                      bad_wkc_count,
+
+											(long)move1.goal,
+
+											(unsigned)move1.busy,
+
+											(unsigned)move1.done,
+
+											(unsigned)move1.error,
+                       (unsigned)move1.limit_flags,
+                       (unsigned long)(move1.peak_step_counts + 0.5f),
+                       (unsigned long)move1.timeout_ms);
             }
             else
             {
@@ -1399,7 +1146,7 @@ int main(void)
 	/* 初始化调试串口，一般为串口1 */
 	Debug_USART_Config();
 	External_USART3_Config();
-	External_USART3_Write("USART3 TX test OK (P3 PD8/PD9, 115200 baud, 8N1)\r\n");
+	External_USART3_Write("USART3 TX test OK (P3 PD8/PD9, 2000000 baud, 8N1)\r\n");
 	
 	/* 初始化系统滴答定时器 */	
 	SysTick_Init();

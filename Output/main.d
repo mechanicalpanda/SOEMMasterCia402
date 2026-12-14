@@ -45,6 +45,7 @@
 ..\..\output\main.o: ..\..\USER\Bsp\LAN8742A\stm32f429_eth.h
 ..\..\output\main.o: ..\..\USER\soem\osal.h
 ..\..\output\main.o: ..\..\USER\servo_control.h
+..\..\output\main.o: ..\..\USER\profile4.h
 ..\..\output\main.o: ..\..\USER\soem\ethercattype.h
 ..\..\output\main.o: ..\..\USER\soem\nicdrv.h
 ..\..\output\main.o: ..\..\USER\comm\cycle_queue.h
