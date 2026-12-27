@@ -317,7 +317,7 @@ void ecx_setbufstat(ecx_portt *port, int idx, int bufstat)
  */
 int ecx_outframe(ecx_portt *port, int idx, int stacknumber)
 {
-   int lp, rval;
+   int lp, rval = 0;
    ec_stackT *stack;
    uint8 *buffer =  NULL;
 
@@ -523,6 +523,18 @@ int ecx_inframe(ecx_portt *port, int idx, int stacknumber)
             ecp =(ec_comt*)(&(*stack->tempbuf)[ETH_HEADERSIZE]); 
             l = etohs(ecp->elength) & 0x0fff;
             idxf = ecp->index;
+            /* A late mailbox reply must not satisfy a reused PDO index.
+             * This port has only two indices and a single physical link. */
+            if (idxf >= EC_MAXBUF || (*stack->rxbufstat)[idxf] != EC_BUF_TX ||
+                port->tempinbufs < ETH_HEADERSIZE + EC_HEADERSIZE + EC_WKCSIZE ||
+                l + ETH_HEADERSIZE + EC_WKCSIZE > port->tempinbufs ||
+                l + ETH_HEADERSIZE + EC_WKCSIZE != (*stack->txbuflength)[idxf] ||
+                ecp->command != (*stack->txbuf)[idxf][ETH_HEADERSIZE+2])
+               return EC_OTHERFRAME;
+            if ((ecp->command == EC_CMD_FPRD || ecp->command == EC_CMD_FPWR) &&
+                memcmp(&(*stack->tempbuf)[ETH_HEADERSIZE+4],
+                       &(*stack->txbuf)[idxf][ETH_HEADERSIZE+4],6))
+               return EC_OTHERFRAME;
             /* found index equals reqested index ? */
             if (idxf == idx) 
             {

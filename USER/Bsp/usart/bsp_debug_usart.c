@@ -160,18 +160,6 @@ void External_USART3_Config(void)
   USART_Cmd(USART3, ENABLE);
 }
 
-/* Send a NUL-terminated string on USART3 without using the printf stream. */
-void External_USART3_Write(const char *text)
-{
-  while (*text != '\0')
-  {
-    while (USART_GetFlagStatus(USART3, USART_FLAG_TXE) == RESET)
-    {
-    }
-    USART_SendData(USART3, (uint8_t)*text++);
-  }
-}
-
 ///重定向c库函数printf到USART1
 int fputc(int ch, FILE *f)
 {

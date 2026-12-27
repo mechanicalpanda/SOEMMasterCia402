@@ -231,25 +231,28 @@ int Servo_Update(ServoAxis *a,
 }
 
 /* Convert motor units only at the boundary of the portable planner. */
-static int start_profile(ServoMove *m, int32_t start, int32_t goal)
+static void build_profile(ServoPlanBuffer *m)
 {
+    const int32_t start = m->start, goal = m->goal;
     const double scale = SERVO_CPR / 60.0;
     const double dt = SERVO_PERIOD_US / 1000000.0;
     Profile4Limits l;
     double rpm = m->max_velocity;
-    double duration_ms, peak_step;
+    double peak_step;
     double p, q, r, d;
     l.velocity = rpm * scale;
     l.acceleration = m->acceleration * scale;
     l.jerk = m->jerk * scale;
     l.snap = m->snap * scale;
 
+    if (m->acceleration > MOVE_MAX_ACCEL_RPM_S || m->jerk > MOVE_MAX_JERK_RPM_S2 ||
+        m->snap > MOVE_MAX_SNAP_RPM_S3) m->limit_flags |= LIMIT_PROFILE;
     if (rpm > MOVE_MAX_RPM) m->limit_flags |= LIMIT_RPM;
-    if (rpm > MOVE_COMMISSION_RPM) m->limit_flags |= LIMIT_TEST_RPM;
+
     if (!Profile4_Plan(&m->profile, (double)((int64_t)goal-start), dt, &l))
     {
         m->limit_flags |= LIMIT_PROFILE;
-        return 0;
+        return;
     }
 
     /* Peak velocity of the rounded profile, not the requested upper bound.
@@ -262,22 +265,69 @@ static int start_profile(ServoMove *m, int32_t start, int32_t goal)
     if (d < 0.0) d = -d;
     peak_step = d*p*(p+q)*(2.0*p+q+r)*dt;
     m->peak_step_counts = (float)peak_step;
+    if (peak_step > MOVE_COMMISSION_RPM * scale * dt + 1e-9)
+        m->limit_flags |= LIMIT_TEST_RPM;
     if (!(peak_step <= MOVE_MAX_ERROR + 1e-9))
         m->limit_flags |= LIMIT_PDO_STEP;
 
-    duration_ms = (double)m->profile.total_ticks * SERVO_PERIOD_US / 1000.0;
-    if (duration_ms + 2.0*dt*1000.0 + SETTLE_MS >= MOVE_TIMEOUT_MS)
-        m->limit_flags |= LIMIT_TIME;
-    if (m->limit_flags) return 0;
+    m->timeout_ms = Servo_MoveTimeoutMs(m->profile.total_ticks, SERVO_PERIOD_US);
+    if (!m->timeout_ms) m->limit_flags |= LIMIT_TIME;
+    if (m->limit_flags) m->timeout_ms = 0;
+}
 
-    duration_ms += MOVE_SETTLE_MARGIN_MS;
-    m->timeout_ms = duration_ms >= MOVE_TIMEOUT_MS ?
-                    MOVE_TIMEOUT_MS : (uint32_t)duration_ms;
+/* Only the inactive slot is written. No EtherCAT I/O or axis commands here. */
+void Servo_PlanCalculate(ServoMove *m)
+{
+    ServoPlanBuffer *slot;
+    if (m->plan_state != PLAN_REQUESTED)
+        return;
 
-    m->start_pos = start;
-    m->tick = 0;
-    m->segment = 0;
-    m->plan_rpm = 0.0f;
+    slot = &m->plans[m->active_plan ^ 1U];
+    m->plan_state = PLAN_CALCULATING;
+    slot->timeout_ms = 0;
+    slot->limit_flags = 0;
+    slot->peak_step_counts = 0.0f;
+    build_profile(slot);
+}
+
+void Servo_PlanPublish(ServoMove *m)
+{
+    /* A cyclic fault or disable during calculation cancels publication. */
+    if (m->plan_state == PLAN_CALCULATING && m->busy && m->armed)
+        m->plan_state = PLAN_READY;
+}
+
+void Servo_PlanPrepare(ServoMove *m)
+{
+    if (m->plan_state != PLAN_REQUESTED)
+        return;
+    Servo_PlanCalculate(m);
+    Servo_PlanPublish(m);
+}
+
+/* Revalidate on fresh PDO feedback before swapping the two slots. */
+static int Servo_PlanActivate(ServoAxis *a, ServoMove *m,
+                              int64_t error, uint32_t now_ms)
+{
+    const uint8_t next = m->active_plan ^ 1U;
+    const ServoPlanBuffer *slot = &m->plans[next];
+    m->limit_flags = slot->limit_flags;
+    m->peak_step_counts = slot->peak_step_counts;
+    if (slot->limit_flags || !slot->timeout_ms ||
+        a->target != slot->start || error > POSITION_TOLERANCE ||
+        error < -POSITION_TOLERANCE)
+    {
+        m->busy = 0;
+        m->error = slot->limit_flags || !slot->timeout_ms ? 5U : 1U;
+        m->plan_state = PLAN_ERROR;
+        return 0;
+    }
+    m->active_plan = next;
+    m->start_pos = slot->start;
+    m->goal = slot->goal;
+    m->timeout_ms = slot->timeout_ms;
+    m->start_ms = now_ms;
+    m->plan_state = PLAN_RUNNING;
     return 1;
 }
 
@@ -285,13 +335,25 @@ static void next_target(ServoAxis *a, ServoMove *m)
 {
     Profile4State y;
     int32_t offset;
-    if (m->tick < m->profile.total_ticks)
+    float accel;
+    if (m->tick < m->plans[m->active_plan].profile.total_ticks)
         ++m->tick;
-    m->segment = Profile4_Sample(&m->profile, m->tick, &y);
+    m->segment = Profile4_Sample(&m->plans[m->active_plan].profile, m->tick, &y);
     m->plan_rpm = (float)(y.velocity * (60.0 / SERVO_CPR));
+    /* Same trajectory sample as position and velocity. Convert once per PDO. */
+    accel = (float)y.acceleration * (float)(60000.0 / SERVO_CPR);
+    m->plan_accel_mrpm_s = (int32_t)(accel + (accel < 0.0f ? -0.5f : 0.5f));
     /* MOVE_SINGLE_LIMIT bounds the signed relative displacement. */
     offset = (int32_t)(y.position + (y.position < 0.0 ? -0.5 : 0.5));
     a->target = m->segment ? m->start_pos + offset : m->goal;
+}
+
+int32_t Servo_CspAccelerationMrpmS(const ServoAxis *a, const ServoMove *m)
+{
+    if (a->step != SERVO_HOLD || a->control != 0x000FU ||
+        !m->busy || !m->segment || m->error || m->plan_state != PLAN_RUNNING)
+        return 0;
+    return m->plan_accel_mrpm_s;
 }
 
 int32_t Servo_CspFeedforwardMrpm(const ServoAxis *a, const ServoMove *m)
@@ -322,14 +384,15 @@ void Servo_MoveUpdate(ServoAxis *a,
 
     /* Check servo state */
 
-    if (a->step != SERVO_HOLD)
+    if (a->step != SERVO_HOLD || a->control != 0x000FU)
     {
+        m->plan_state = PLAN_IDLE;
         m->segment = 0;
         m->plan_rpm = 0.0f;
+        m->plan_accel_mrpm_s = 0;
         m->armed = 0;
         m->busy = 0;
         m->done = 0;
-
         return;
     }
 
@@ -348,16 +411,15 @@ void Servo_MoveUpdate(ServoAxis *a,
 
     /* Reject new command while moving */
 
-    if (cmd && m->busy)
-    {
-        m->error = 1;
-        cmd = 0;
-    }
+    if (m->busy)
+        cmd = 0; /* Never disturb feedforward on a duplicate request. */
 
     /* Process new position command */
 
     if (cmd)
     {
+        ServoPlanBuffer *slot = &m->plans[m->active_plan ^ 1U];
+        m->plan_state = PLAN_ERROR; /* overwritten on acceptance */
         m->done = 0;
         m->limit_flags = 0;
         m->peak_step_counts = 0.0f;
@@ -395,41 +457,42 @@ void Servo_MoveUpdate(ServoAxis *a,
             return;
         }
 
-        if (!start_profile(m, a->target, (int32_t)goal))
-        {
-            m->error = 5; /* Inspect limit_flags for all preflight failures. */
-            return;
-        }
-
-        /* Accept motion command */
-
-        m->goal = (int32_t)goal;
-
-        m->start_ms = now_ms;
-
+        /* Snapshot all request fields. Keep holding the previous target. */
+        slot->start = a->target;
+        slot->goal = (int32_t)goal;
+        slot->max_velocity = m->max_velocity;
+        slot->acceleration = m->acceleration;
+        slot->jerk = m->jerk;
+        slot->snap = m->snap;
+        m->tick = 0;
+        m->segment = 0;
+        m->plan_rpm = 0.0f;
+        m->plan_accel_mrpm_s = 0;
         m->busy = 1;
         m->inside = 0;
         m->error = 0;
+        m->start_ms = now_ms; /* deadline while awaiting preparation */
+        m->plan_state = PLAN_REQUESTED;
+        return;
     }
-
-    /* No active motion */
 
     if (!m->busy)
         return;
-
     /* Check following error and timeout */
 
     if (error > MOVE_MAX_ERROR ||
         error < -MOVE_MAX_ERROR ||
         (uint32_t)(now_ms - m->start_ms)
-        >= m->timeout_ms)
+        >= (m->plan_state == PLAN_RUNNING ? m->timeout_ms : MOVE_PREP_TIMEOUT_MS))
     {
+        m->plan_state = PLAN_ERROR;
         m->error = (error > MOVE_MAX_ERROR ||
                     error < -MOVE_MAX_ERROR)
                     ? 3 : 4;
 
         m->segment = 0;
         m->plan_rpm = 0.0f;
+        m->plan_accel_mrpm_s = 0;
         m->busy = 0;
         m->armed = 0;
 
@@ -438,6 +501,12 @@ void Servo_MoveUpdate(ServoAxis *a,
 
         return;
     }
+
+    if (m->plan_state == PLAN_READY &&
+        !Servo_PlanActivate(a, m, error, now_ms))
+        return;
+    if (m->plan_state != PLAN_RUNNING)
+        return;
 
     /* Position interpolation */
 
@@ -449,7 +518,7 @@ void Servo_MoveUpdate(ServoAxis *a,
 
     /* Check positioning complete */
 
-    if (m->tick < m->profile.total_ticks || a->target != m->goal ||
+    if (m->tick < m->plans[m->active_plan].profile.total_ticks || a->target != m->goal ||
         error > POSITION_TOLERANCE ||
         error < -POSITION_TOLERANCE)
     {
@@ -465,5 +534,6 @@ void Servo_MoveUpdate(ServoAxis *a,
     {
         m->busy = 0;
         m->done = 1;
+        m->plan_state = PLAN_DONE;
     }
 }

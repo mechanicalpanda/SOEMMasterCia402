@@ -1,0 +1,207 @@
+--- a/USER/comm/host_monitor.h
++++ b/USER/comm/host_monitor.h
+@@ -1,6 +1,29 @@
+ #ifndef HOST_MONITOR_H
+ #define HOST_MONITOR_H
+ #include "servo_protocol.h"
++
++typedef enum {
++    DISABLE_NONE = 0,
++    DISABLE_HOST_COMMAND = 1,
++    DISABLE_HEARTBEAT_TIMEOUT = 2,
++    DISABLE_PDO_INVALID = 3,
++    DISABLE_DRIVE_FAULT = 4,
++    DISABLE_FOLLOW_ERROR = 5,
++    DISABLE_MOVE_TIMEOUT = 6,
++    DISABLE_REMOTE_CONFLICT = 7,
++    DISABLE_WRONG_MODE = 8,
++    DISABLE_ENABLE_TIMEOUT = 9,
++    DISABLE_BAD_STATE = 10,
++    DISABLE_LOCAL = 11
++} ServoDisableReason;
++
++typedef struct {
++    ServoDisableReason reason; /* Result of the most recent Take only. */
++    uint32_t last_beat_ms, max_gap_ms, beats;
++    uint16_t lease_id;
++} HostDiagnostics;
++
++extern volatile HostDiagnostics host_diag;
+ 
+ /* Consume one accepted request before preparing the next PDO. */
+ uint8_t HostMonitor_Take(uint32_t now, int enabled, int busy);
+--- a/USER/comm/host_monitor.c
++++ b/USER/comm/host_monitor.c
+@@ -22,6 +22,7 @@
+     return 0;
+ }
+ 
++volatile HostDiagnostics host_diag;
+ static uint16_t owner;
+ static uint32_t beat_ms;
+ static uint8_t action, awaiting_beat;
+@@ -46,21 +47,29 @@
+     uint8_t cmd = action;
+     action = 0;
+     blocked = busy;
++    host_diag.reason = DISABLE_NONE;
+     if (expired(now) || (owner && (busy || !(latest.flags & SP_VALID)))) {
++        host_diag.reason = expired(now) ? DISABLE_HEARTBEAT_TIMEOUT :
++                           busy ? DISABLE_REMOTE_CONFLICT : DISABLE_PDO_INVALID;
+         owner = 0;
+         return SP_DISABLE;
+     }
+     if (owner && awaiting_beat) {
+         if (enabled || latest.control || latest.step || latest.mode != SP_CSP ||
+             (latest.status & 8U) || !divisor) {
++            host_diag.reason = DISABLE_REMOTE_CONFLICT;
+             owner = 0;
+             return SP_DISABLE;
+         }
+         return 0;
+     }
+     if (!enabled && cmd != SP_ENABLE) owner = 0;
+-    if (cmd == SP_PLAN)
+-        return (enabled && owner && !busy && !awaiting_beat) ? SP_PLAN : SP_DISABLE;
++    if (cmd == SP_PLAN) {
++        if (enabled && owner && !busy && !awaiting_beat) return SP_PLAN;
++        host_diag.reason = DISABLE_REMOTE_CONFLICT;
++        return SP_DISABLE;
++    }
++    if (cmd == SP_DISABLE) host_diag.reason = DISABLE_HOST_COMMAND;
+     if (cmd != SP_DISABLE && (enabled || busy)) return 0;
+     return cmd;
+ }
+@@ -75,6 +84,13 @@
+     }
+     if (cmd == SP_HEARTBEAT) {
+         if (owner != seq || expired(last_rx_ms)) return SP_BAD_STATE;
++        if (owner) {
++            uint32_t gap = last_rx_ms - beat_ms;
++            if (host_diag.beats && gap > host_diag.max_gap_ms)
++                host_diag.max_gap_ms = gap;
++            host_diag.last_beat_ms = last_rx_ms;
++            ++host_diag.beats;
++        }
+         beat_ms = last_rx_ms;
+         if (awaiting_beat) {
+             awaiting_beat = 0;
+@@ -95,6 +111,8 @@
+            to acknowledge this lease with its first matching heartbeat. */
+         plan_seq = 0;
+         owner = seq;
++        host_diag.lease_id = seq;
++        host_diag.beats = host_diag.max_gap_ms = host_diag.last_beat_ms = 0;
+         awaiting_beat = 1;
+         beat_ms = last_rx_ms;
+         return 0;
+--- a/USER/main.c
++++ b/USER/main.c
+@@ -322,6 +322,63 @@
+     if (fault_code_valid) s->flags |= SP_FAULT_CODE_VALID;
+     s->move_seq = serial_move_seq;
+     HostMonitor_Publish(s);
++}
++
++/* Keil Watch: latch one snapshot per falling edge. RAM only.
++ * No printing, SDO or serial traffic in the control path. */
++typedef struct {
++    ServoDisableReason reason;
++    uint32_t count, time_ms, last_beat_ms, beat_age_ms, max_gap_ms, beats;
++    uint16_t lease_id, prev_cw, prev_sw, sent_cw, rx_sw;
++    int32_t rx_wkc, expected_wkc, target, actual, error_counts;
++    uint8_t prev_step, axis_error, move_error, rx_valid;
++} DisableSnapshot;
++
++volatile DisableSnapshot disable_diag;
++
++static ServoDisableReason DisableCause(int rx, uint8_t requested)
++{
++    if (host_diag.reason != DISABLE_NONE) return host_diag.reason;
++    if (!requested) return DISABLE_LOCAL;
++    if (rx != expectedWKC) return DISABLE_PDO_INVALID;
++    switch (axis1.error) {
++    case SERVO_BAD_WKC:     return DISABLE_PDO_INVALID;
++    case SERVO_DRIVE_FAULT: return DISABLE_DRIVE_FAULT;
++    case SERVO_WRONG_MODE:  return DISABLE_WRONG_MODE;
++    case SERVO_TIMEOUT:     return DISABLE_ENABLE_TIMEOUT;
++    case SERVO_BAD_STATE:   return DISABLE_BAD_STATE;
++    default: break;
++    }
++    if (move1.error == 3) return DISABLE_FOLLOW_ERROR;
++    if (move1.error == 4) return DISABLE_MOVE_TIMEOUT;
++    return DISABLE_LOCAL;
++}
++
++static void RecordDisable(ServoDisableReason cause, uint16_t prev_cw,
++                          uint8_t prev_step, int rx)
++{
++    volatile DisableSnapshot *d = &disable_diag;
++    d->time_ms = host_sample.time_ms;
++    d->reason = cause;
++    d->lease_id = host_diag.lease_id;
++    d->beats = host_diag.beats;
++    d->last_beat_ms = host_diag.last_beat_ms;
++    d->beat_age_ms = d->beats ? d->time_ms - d->last_beat_ms : 0;
++    d->max_gap_ms = host_diag.max_gap_ms;
++    d->prev_step = prev_step;
++    d->prev_cw = prev_cw;
++    d->prev_sw = host_sample.status;
++    d->sent_cw = host_sample.control;
++    d->rx_wkc = rx;
++    d->expected_wkc = expectedWKC;
++    d->rx_valid = rx == expectedWKC && expectedWKC > 0;
++    d->rx_sw = d->rx_valid ? inputs1->StatusWord : 0;
++    d->target = host_sample.target;
++    d->actual = d->rx_valid ? inputs1->CurrentPosition : 0;
++    d->error_counts = d->rx_valid ? HostSaturate((int64_t)d->target - d->actual) : 0;
++    d->axis_error = axis1.error;
++    d->move_error = move1.error;
++    ++d->count;
+ }
+ 
+ /* Fault reset state machine */
+@@ -755,6 +812,9 @@
+ {
+     uint32_t begin = DWT->CYCCNT;
+     uint32_t tx, rx_us, phase;
++    const uint16_t prev_cw = host_sample.control;
++    const uint8_t prev_step = axis1.step;
++    uint8_t requested;
+     const uint32_t cycles_per_us = SystemCoreClock / 1000000U;
+     /* TIM3 counts microseconds. Count cycles crossing the next release
+        even if the task itself took less than a whole period. */
+@@ -792,6 +852,7 @@
+ 
+     if (reset_phase != RESET_IDLE)
+         motor_enable = 0;
++    requested = motor_enable == 1U;
+     if (motor_enable != 1U)
+     {
+         outputs1->ControlWord = 0;
+@@ -821,6 +882,9 @@
+ 
+     FaultService(1, wkc == expectedWKC, outputs1->ControlWord);
+     ecat_app(wkc == expectedWKC);
++    /* Capture before HostSample_End replaces the previous status word. */
++    if ((prev_step != SERVO_OFF || requested) && !motor_enable)
++        RecordDisable(DisableCause(wkc, requested), prev_cw, prev_step, wkc);
+     HostSample_End(wkc);
+     Trace_End(wkc);
+     ++print_count;
+--- a/tests/test_host_monitor.c
++++ b/tests/test_host_monitor.c
+@@ -160,10 +160,13 @@
+     }
+     assert(!HostMonitor_Take(752,1,0));
+     assert(HostMonitor_Take(760,1,0)==SP_DISABLE);
++    assert(host_diag.reason==DISABLE_HEARTBEAT_TIMEOUT && host_diag.beats==1);
+     m.command=SP_ENABLE; m.seq++; send(&m);
+     assert(last.type==SP_ACK);
+     m.command=SP_DISABLE; m.seq++; send(&m);
+     assert(last.type==SP_ACK && HostMonitor_Take(16,0,0)==SP_DISABLE);
++    assert(host_diag.reason==DISABLE_HOST_COMMAND);
+     assert(!HostMonitor_Take(24,0,0));
++    assert(host_diag.reason==DISABLE_NONE);
+     puts("PASS: CSP relative/absolute, limits, 800 counts, monitor, fault, reset, enable, duplicate, heartbeat timeout, disable priority");
+ }

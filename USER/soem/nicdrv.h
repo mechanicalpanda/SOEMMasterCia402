@@ -136,6 +136,7 @@ int ec_closenic(void);
 void ec_setbufstat(int idx, int bufstat);
 int ec_getindex(void);
 int ec_outframe(int idx, int sock);
+int ec_inframe(int idx, int stacknumber);
 int ec_pdo_outframe(void);
 void ec_set_pdo_queue(uint32 len, uint32 count);
 

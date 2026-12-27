@@ -46,6 +46,11 @@
 ..\..\output\main.o: ..\..\USER\soem\osal.h
 ..\..\output\main.o: ..\..\USER\servo_control.h
 ..\..\output\main.o: ..\..\USER\profile4.h
+..\..\output\main.o: ..\..\USER\comm\host_monitor.h
+..\..\output\main.o: ..\..\..\..\..\QtSoftware\protocol\servo_protocol.h
+..\..\output\main.o: C:\Keil_v5\ARM\ARMCC\Bin\..\include\stddef.h
+..\..\output\main.o: ..\..\USER\comm\master_sdo.h
+..\..\output\main.o: C:\Keil_v5\ARM\ARMCC\Bin\..\include\string.h
 ..\..\output\main.o: ..\..\USER\soem\ethercattype.h
 ..\..\output\main.o: ..\..\USER\soem\nicdrv.h
 ..\..\output\main.o: ..\..\USER\comm\cycle_queue.h

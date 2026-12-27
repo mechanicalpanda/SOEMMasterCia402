@@ -43,13 +43,18 @@ void Delay_us(__IO u32 nTime);
 
 void osal_getSysTime (sys_timer_t *timer)
 {
-    timer->usecH =  sys_timer.usecH;
-	timer->usecL =  sys_timer.usecL;
+    /* SysTick can roll the low word while TIM3 checks a receive timeout. */
+    do {
+        timer->usecH = sys_timer.usecH;
+        timer->usecL = sys_timer.usecL;
+    } while (timer->usecH != sys_timer.usecH);
 }
 
 uint64_t osal_getSysTime_us(void)
 {
-	return sys_timer.usecH * USECS_PER_HIGH + sys_timer.usecL;
+    sys_timer_t now;
+    osal_getSysTime(&now);
+    return (uint64_t)now.usecH * USECS_PER_HIGH + now.usecL;
 }
 
 void osal_timer_start (osal_timert * self,uint32_t timeout_usec)

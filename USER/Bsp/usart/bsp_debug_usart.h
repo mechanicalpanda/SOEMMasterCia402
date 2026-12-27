@@ -26,7 +26,6 @@
 
 void Debug_USART_Config(void);
 void External_USART3_Config(void);
-void External_USART3_Write(const char *text);
 //int fputc(int ch, FILE *f);
 
 #endif /* __USART1_H */

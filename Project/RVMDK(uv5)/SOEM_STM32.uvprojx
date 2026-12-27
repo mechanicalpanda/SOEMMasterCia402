@@ -340,7 +340,7 @@
               <MiscControls>--gnu</MiscControls>
               <Define>STM32F40_41xxx,USE_STDPERIPH_DRIVER,</Define>
               <Undefine></Undefine>
-              <IncludePath>..\..\Libraries\CMSIS\Device\ST\STM32F4xx\Include;..\..\Libraries\STM32F4xx_StdPeriph_Driver\inc;..\..\Libraries\CMSIS\Include;..\..\USER;..\..\USER\App;..\..\USER\Bsp\LAN8742A;..\..\USER\soem;..\..\USER\comm</IncludePath>
+              <IncludePath>..\..\Libraries\CMSIS\Device\ST\STM32F4xx\Include;..\..\Libraries\STM32F4xx_StdPeriph_Driver\inc;..\..\Libraries\CMSIS\Include;..\..\USER;..\..\USER\App;..\..\USER\Bsp\LAN8742A;..\..\USER\soem;..\..\USER\comm;..\..\..\..\..\QtSoftware\protocol</IncludePath>
             </VariousControls>
           </Cads>
           <Aads>
@@ -776,6 +776,46 @@
               <FileName>netconf.c</FileName>
               <FileType>1</FileType>
               <FilePath>..\..\USER\App\netconf.c</FilePath>
+            </File>
+            <File>
+              <FileName>host_uart.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\..\USER\Bsp\usart\host_uart.c</FilePath>
+            </File>
+            <File>
+              <FileName>host_uart.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\..\USER\Bsp\usart\host_uart.h</FilePath>
+            </File>
+            <File>
+              <FileName>host_monitor.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\..\USER\comm\host_monitor.c</FilePath>
+            </File>
+            <File>
+              <FileName>host_monitor.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\..\USER\comm\host_monitor.h</FilePath>
+            </File>
+            <File>
+              <FileName>master_sdo.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\..\USER\comm\master_sdo.c</FilePath>
+            </File>
+            <File>
+              <FileName>master_sdo.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\..\USER\comm\master_sdo.h</FilePath>
+            </File>
+            <File>
+              <FileName>servo_protocol.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\..\..\..\..\QtSoftware\protocol\servo_protocol.c</FilePath>
+            </File>
+            <File>
+              <FileName>servo_protocol.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\..\..\..\..\QtSoftware\protocol\servo_protocol.h</FilePath>
             </File>
             <File>
               <FileName>servo_control.c</FileName>
