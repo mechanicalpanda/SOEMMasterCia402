@@ -13,7 +13,7 @@ typedef struct {
     uint32_t bits;
 } SdoRequest;
 typedef struct {
-    uint8_t state, result, submitted;
+    uint8_t state, result, submitted, slave;
     SdoRequest req;
     uint32_t started, elapsed, bits, abort_code;
 } SdoJob;

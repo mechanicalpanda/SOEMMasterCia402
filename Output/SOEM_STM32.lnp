@@ -45,6 +45,7 @@
 "..\..\output\host_monitor.o"
 "..\..\output\master_sdo.o"
 "..\..\output\servo_protocol.o"
+"..\..\output\ethercat_master.o"
 "..\..\output\servo_control.o"
 "..\..\output\profile4.o"
 "..\..\output\bsp_led.o"

@@ -818,6 +818,16 @@
               <FilePath>..\..\..\..\..\QtSoftware\protocol\servo_protocol.h</FilePath>
             </File>
             <File>
+              <FileName>ethercat_master.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\..\USER\ethercat_master.c</FilePath>
+            </File>
+            <File>
+              <FileName>ethercat_master.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\..\USER\ethercat_master.h</FilePath>
+            </File>
+            <File>
               <FileName>servo_control.c</FileName>
               <FileType>1</FileType>
               <FilePath>..\..\USER\servo_control.c</FilePath>

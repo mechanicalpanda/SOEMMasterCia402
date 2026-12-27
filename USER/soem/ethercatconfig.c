@@ -178,6 +178,8 @@ int ecx_config_init(ecx_contextt *context, uint8 usetable)
    wkc = ecx_BRD(context->port, 0x0000, ECT_REG_TYPE, sizeof(w), &w, EC_TIMEOUTSAFE);   /* detect number of slaves */
    if (wkc > 0)
    {
+      /* Slot zero is reserved for the master. */
+      if (wkc >= context->maxslave) return 0;
       *(context->slavecount) = wkc;
       b = 0x00;
       ecx_BWR(context->port, 0x0000, ECT_REG_DLPORT, sizeof(b), &b, EC_TIMEOUTRET3);     /* deact loop manual */

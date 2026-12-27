@@ -1636,7 +1636,7 @@ int ecx_send_processdata_group(ecx_contextt *context, uint8 group)
                   /* FPRMW in second datagram */
                   context->DCtO = ecx_adddatagram(context->port, &(context->port->txbuf[idx]), EC_CMD_FRMW, idx, FALSE,
                                            context->slavelist[context->grouplist[group].DCnext].configadr,
-                                           ECT_REG_DCSYSTIME, sizeof(context->DCtime), context->DCtime);
+                                           ECT_REG_DCSYSTIME, sizeof(*context->DCtime), context->DCtime);
                   first = FALSE;
                }
                /* send frame */
@@ -1674,7 +1674,7 @@ int ecx_send_processdata_group(ecx_contextt *context, uint8 group)
                   /* FPRMW in second datagram */
                   context->DCtO = ecx_adddatagram(context->port, &(context->port->txbuf[idx]), EC_CMD_FRMW, idx, FALSE,
                                            context->slavelist[context->grouplist[group].DCnext].configadr,
-                                           ECT_REG_DCSYSTIME, sizeof(context->DCtime), context->DCtime);
+                                           ECT_REG_DCSYSTIME, sizeof(*context->DCtime), context->DCtime);
                   first = FALSE;
                }
                /* send frame */
@@ -1713,7 +1713,7 @@ int ecx_send_processdata_group(ecx_contextt *context, uint8 group)
                /* FPRMW in second datagram */
                context->DCtO = ecx_adddatagram(context->port, &(context->port->txbuf[idx]), EC_CMD_FRMW, idx, FALSE,
                                         context->slavelist[context->grouplist[group].DCnext].configadr,
-                                        ECT_REG_DCSYSTIME, sizeof(context->DCtime), context->DCtime);
+                                        ECT_REG_DCSYSTIME, sizeof(*context->DCtime), context->DCtime);
                first = FALSE;
             }
             /* send frame */

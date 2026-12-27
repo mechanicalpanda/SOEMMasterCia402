@@ -61,3 +61,4 @@
 ..\..\output\main.o: ..\..\USER\soem\ethercatfoe.h
 ..\..\output\main.o: ..\..\USER\soem\ethercatconfig.h
 ..\..\output\main.o: ..\..\USER\soem\ethercatprint.h
+..\..\output\main.o: ..\..\USER\ethercat_master.h

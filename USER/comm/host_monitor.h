@@ -1,6 +1,8 @@
 #ifndef HOST_MONITOR_H
 #define HOST_MONITOR_H
 #include "servo_protocol.h"
+#define SERVO_AXIS_COUNT 2U
+/* Host monitor slots are zero based. Serial and SOEM addresses start at 1. */
 
 typedef enum {
     DISABLE_NONE = 0,
@@ -23,16 +25,16 @@ typedef struct {
     uint16_t lease_id;
 } HostDiagnostics;
 
-extern volatile HostDiagnostics host_diag;
+extern volatile HostDiagnostics host_diag[SERVO_AXIS_COUNT];
 
 /* Consume one accepted request before preparing the next PDO. */
-uint8_t HostMonitor_Take(uint32_t now, int enabled, int busy);
-uint16_t HostMonitor_GetPlan(SpPlan *plan);
+uint8_t HostMonitor_Take(unsigned slot, uint32_t now, int enabled, int busy);
+uint16_t HostMonitor_GetPlan(unsigned slot, SpPlan *plan);
 int HostMonitor_SdoWriteAllowed(void);
 void HostMonitor_SdoFinish(void);
 void HostMonitor_Init(void);
 void HostMonitor_Poll(uint32_t now_ms);
-void HostMonitor_Publish(const SpStatus *sample);
+void HostMonitor_Publish(unsigned slot, const SpStatus *sample);
 extern volatile uint32_t host_frames_rx, host_frames_tx, host_tx_dropped;
 extern volatile uint32_t host_parse_errors;
 #endif

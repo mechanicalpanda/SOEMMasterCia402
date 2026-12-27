@@ -212,7 +212,7 @@ int ecx_setupnic(ecx_portt *port, const char *ifname, int secondary)
 
 void ecx_set_pdo_queue(ecx_portt *port, uint32 len, uint32 count) 
 {
-	cycle_queue_create(&(port->pdo_send_queue),port->pdo_send_buf,ETH_HEADERSIZE + EC_HEADERSIZE + EC_WKCSIZE + EC_HEADERSIZE + 4 + len,count,0);
+	cycle_queue_create(&(port->pdo_send_queue),port->pdo_send_buf,ETH_HEADERSIZE + EC_HEADERSIZE + EC_WKCSIZE + EC_HEADERSIZE + sizeof(int64) + len,count,0);
 }
 
 /** Close sockets used
@@ -333,6 +333,7 @@ int ecx_outframe(ecx_portt *port, int idx, int stacknumber)
    lp = (*stack->txbuflength)[idx];
    
    if((*stack->txbuf)[idx][0x10] == 0x0C){
+      if (lp != port->pdo_send_queue.element_size) return 0;
       buffer = cycle_queue_push_empty(&(port->pdo_send_queue));
 	  if(buffer != NULL && lp == port->pdo_send_queue.element_size){
 	     memcpy((uint8*)&buffer[0], (*stack->txbuf)[idx], lp);
