@@ -34,6 +34,18 @@ int HostMonitor_SdoWriteAllowed(void);
 void HostMonitor_SdoFinish(void);
 void HostMonitor_Init(void);
 void HostMonitor_Poll(uint32_t now_ms);
+/* One slot holds all subscribed axes from ONE PDO cycle. */
+#define HOST_SCOPE_DEPTH 16U
+typedef struct {
+    uint32_t head, tail, peak, overflows, overflow_frames;
+    uint32_t tx_drops, cancelled, submitted;
+} HostScopeDiagnostics;
+extern volatile HostScopeDiagnostics host_scope_diag;
+unsigned HostMonitor_Queued(void);
+/* TIM3: publish each axis and commit once after both latest values are ready. */
+void HostMonitor_Commit(void);
+/* Foreground: send at most one snapshot. Must be outside the PDO guard. */
+void HostMonitor_Drain(void);
 void HostMonitor_Publish(unsigned slot, const SpStatus *sample);
 extern volatile uint32_t host_frames_rx, host_frames_tx, host_tx_dropped;
 extern volatile uint32_t host_parse_errors;

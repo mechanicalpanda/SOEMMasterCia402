@@ -22,6 +22,8 @@
 #include "servo_control.h"
 #include "host_monitor.h"
 #include "master_sdo.h"
+#include "rt_stats.h"
+#include "Bsp/usart/host_uart.h"
 #include <string.h>
 #include "ethercattype.h"
 #include "nicdrv.h"
@@ -41,8 +43,16 @@ extern __IO uint8_t EthLinkStatus;
 __IO uint32_t LocalTime = 0; /* this variable is used to create a time reference incremented by the PDO period */
 
 __IO uint32_t pdoTimeFlag = 0;
-/* Only the planner can transfer SOEM ownership to TIM3. */
-static volatile uint8_t plan_irq_owner;
+/* OP: only TIM3 runs PDO. Startup continues to use pdoTimeFlag.
+ * A foreground slot serializes the shared UART, mailbox and snapshot state.
+ * Never spin in TIM3 waiting for the interrupted foreground to finish. */
+static volatile uint8_t cyclic_irq, foreground_slot;
+static volatile uint32_t cycles_done, pdo_deferred, pdo_deferred_slot;
+static volatile uint32_t host_peak_us, tx_prepare_peak_us;
+enum { SLOT_HOST=1, SLOT_SDO, SLOT_REPORT };
+#define HOST_GUARD_US 250U
+
+static volatile uint8_t planning_active;
 static volatile uint32_t plan_us, plan_max_us, plan_pdos, plan_pdos_total;
 static volatile uint32_t pdo_us, pdo_max_us, pdo_overruns;
 static volatile int print_count, bad_wkc_count;
@@ -105,7 +115,7 @@ int32 pll_out = 0;
 extern int8_t ethernetif_init(void);
 int oloop, iloop;
 
-/* RAM trace. Only the main PDO loop writes records. */
+/* RAM trace. Only the cyclic IRQ writes records. */
 #define TRACE_N 512U
 
 typedef struct
@@ -162,6 +172,48 @@ typedef struct {
 } ServoDevice;
 
 static ServoDevice axes[SERVO_AXIS_COUNT];
+
+/* Single producer (TIM3), single consumer (foreground). No printf in PDO. */
+enum { LOG_REJECT, LOG_RESET, LOG_TIMEOUT, LOG_CANCEL, LOG_OK, LOG_HEADER, LOG_ROW };
+typedef struct {
+    unsigned kind, slot, sw;
+    TraceRow row;
+} PdoLog;
+static PdoLog logs[8];
+static volatile unsigned log_in, log_out, log_dropped;
+static int QueueLog(unsigned kind, unsigned slot, unsigned sw, const TraceRow *row)
+{
+    PdoLog *entry;
+    if (log_in-log_out >= 8U) { ++log_dropped; return 0; }
+    entry=&logs[log_in%8U];
+    entry->kind=kind;
+    entry->slot=slot;
+    entry->sw=sw;
+    if(row) entry->row=*row;
+    __DMB();
+    ++log_in;
+    return 1;
+}
+static ServoPair pair;
+static PairQueue pair_queue;
+/* DWT cycles, lifetime peaks. SEG_CMD still reports total command work. */
+static volatile uint32_t cmd_pre_peak_cycles, cmd_post_peak_cycles;
+static int PairActive(void)
+{
+    return pair.state>=PLAN_REQUESTED && pair.state<=PLAN_RUNNING;
+}
+static void StopBoth(void)
+{
+    unsigned i;
+    Pair_Abort(&pair,6);
+    for(i=0;i<2;i++) {
+        ServoDevice *d=&axes[i];
+        d->motor_enable=0;
+        d->outputs->ControlWord=0;
+        d->outputs->TargetVelocity=0;
+        d->outputs->AccelerationMrpmS=0;
+    }
+}
 static uint32_t last_pdo_ms;
 volatile uint32_t pdo_max_gap_ms, pdo_skipped;
 volatile int64 dc_period_ns;
@@ -233,7 +285,7 @@ static void Trace_End(ServoDevice *dvc, int rx)
         return;
     }
 
-    if (plan_irq_owner || dvc->move.busy || dvc->move.request)
+    if (planning_active || dvc->move.busy || dvc->move.request)
         return;
     if (dvc->trace_dump)
     {
@@ -241,24 +293,48 @@ static void Trace_End(ServoDevice *dvc, int rx)
         dvc->trace_left = dvc->trace_count;
         dvc->trace_rd = (dvc->trace_wr + TRACE_N - dvc->trace_count) % TRACE_N;
         dvc->trace_div = 0;
-        printf("TR,axis,ms,tp,ap,diff,vel,goal,wkc,valid,sw,cw,nextCW,mode,step0,step1,busy0,busy1,done,axisErr,moveErr,plan_mrpm\r\n");
+        if(!QueueLog(LOG_HEADER,dvc->slot,0,NULL)) dvc->trace_dump=1;
         return;
     }
     if (!dvc->trace_left || ++dvc->trace_div < 3U)
         return;
     dvc->trace_div = 0;
     r = &dvc->trace_buf[dvc->trace_rd];
-    printf("TR,%u,%lu,%ld,%ld,%ld,%ld,%ld,%d,%u,%04X,%04X,%04X,%u,%u,%u,%u,%u,%u,%u,%u,%ld\r\n",
-           dvc->slot+1U, (unsigned long)r->ms, (long)r->tp, (long)r->ap,
-           (long)r->diff, (long)r->vel, (long)r->goal,
-           r->wkc_rx, (unsigned)r->valid, (unsigned)r->sw,
-           (unsigned)r->cw, (unsigned)r->next_cw, (unsigned)r->mode,
-           (unsigned)r->step_before, (unsigned)r->step_after,
-           (unsigned)r->busy_before, (unsigned)r->busy_after,
-           (unsigned)r->done, (unsigned)r->axis_err, (unsigned)r->move_err,
-           (long)r->plan_mrpm);
+    if(!QueueLog(LOG_ROW,dvc->slot,0,r)) return;
     dvc->trace_rd = (dvc->trace_rd + 1U) % TRACE_N;
     --dvc->trace_left;
+}
+
+static void DrainLog(void)
+{
+    const PdoLog *entry;
+    const TraceRow *r;
+    if(log_out==log_in) return;
+    __DMB();
+    entry=&logs[log_out%8U];
+    r=&entry->row;
+    switch(entry->kind) {
+    case LOG_REJECT: printf("Request rejected: need Fault, CW=0, enable=0, one request\r\n"); break;
+    case LOG_RESET: printf("Reset requested\r\n"); break;
+    case LOG_TIMEOUT: printf("Reset timeout SW=%04X\r\n",entry->sw); break;
+    case LOG_CANCEL: printf("Reset cancelled SW=%04X\r\n",entry->sw); break;
+    case LOG_OK: printf("Reset OK SW=%04X, enable=0\r\n",entry->sw); break;
+    case LOG_HEADER: printf("TR,axis,ms,tp,ap,diff,vel,goal,wkc,valid,sw,cw,nextCW,mode,step0,step1,busy0,busy1,done,axisErr,moveErr,plan_mrpm\r\n");
+        break;
+    case LOG_ROW:
+        printf("TR,%u,%lu,%ld,%ld,%ld,%ld,%ld,%d,%u,%04X,%04X,%04X,%u,%u,%u,%u,%u,%u,%u,%u,%ld\r\n",
+               entry->slot+1U, (unsigned long)r->ms, (long)r->tp, (long)r->ap,
+               (long)r->diff, (long)r->vel, (long)r->goal,
+               r->wkc_rx, (unsigned)r->valid, (unsigned)r->sw,
+               (unsigned)r->cw, (unsigned)r->next_cw, (unsigned)r->mode,
+               (unsigned)r->step_before, (unsigned)r->step_after,
+               (unsigned)r->busy_before, (unsigned)r->busy_after,
+               (unsigned)r->done, (unsigned)r->axis_err, (unsigned)r->move_err,
+               (long)r->plan_mrpm);
+        break;
+    }
+    __DMB();
+    ++log_out;
 }
 
 static void CycleTimeUpdate(void)
@@ -397,7 +473,7 @@ static int SdoDatagram(int write, uint16_t reg, uint16_t size, uint8_t *data)
     return rc;
 }
 
-/* Foreground only, after RunPdoCycle and periodic logging. The planning
+/* Foreground only, after RunPdoCycle, before periodic logging. The cyclic
  * ISR never enters this function. The next TIM3 release always wins. */
 static void ServiceSdo(void)
 {
@@ -464,8 +540,8 @@ static void FaultService(ServoDevice *dvc, uint16 slave,
 
     int fault;
 
-    /* Leave manual requests pending while TIM3 owns the bus. */
-    if (!plan_irq_owner)
+    /* Leave manual requests pending during planning. */
+    if (!planning_active)
     {
         dvc->motor_fault_read = 0;
         dvc->motor_fault_reset = 0;
@@ -495,8 +571,8 @@ static void FaultService(ServoDevice *dvc, uint16 slave,
     if (!fault)
         dvc->fault_code_valid = 0;
 
-    /* SDO and reset logging are foreground-only. */
-    if (plan_irq_owner)
+    /* Defer manual service while the planner owns its buffer. */
+    if (planning_active)
         return;
 
     /*---------------------------------------
@@ -516,8 +592,7 @@ static void FaultService(ServoDevice *dvc, uint16 slave,
             sent_cw != 0 ||
             (read_req && reset_req))
         {
-            printf("Request rejected: need Fault, "
-                   "CW=0, enable=0, one request\r\n");
+            QueueLog(LOG_REJECT,dvc->slot,sw,NULL);
 
             return;
         }
@@ -539,7 +614,7 @@ static void FaultService(ServoDevice *dvc, uint16 slave,
 
         dvc->reset_phase = RESET_LOW;
 
-        printf("Reset requested\r\n");
+        QueueLog(LOG_RESET,dvc->slot,sw,NULL);
 
         return;
     }
@@ -555,8 +630,7 @@ static void FaultService(ServoDevice *dvc, uint16 slave,
     {
         dvc->reset_phase = RESET_IDLE;
 
-        printf("Reset timeout SW=%04X\r\n",
-               (unsigned)sw);
+        QueueLog(LOG_TIMEOUT,dvc->slot,sw,NULL);
 
         return;
     }
@@ -571,8 +645,7 @@ static void FaultService(ServoDevice *dvc, uint16 slave,
         {
             dvc->reset_phase = RESET_IDLE;
 
-            printf("Reset cancelled SW=%04X\r\n",
-                   (unsigned)sw);
+            QueueLog(LOG_CANCEL,dvc->slot,sw,NULL);
 
             return;
         }
@@ -599,8 +672,7 @@ static void FaultService(ServoDevice *dvc, uint16 slave,
         if (dvc->axis.error == SERVO_DRIVE_FAULT)
             dvc->axis.error = SERVO_OK;
 
-        printf("Reset OK SW=%04X, enable=0\r\n",
-               (unsigned)sw);
+        QueueLog(LOG_OK,dvc->slot,sw,NULL);
     }
 }
 
@@ -622,11 +694,15 @@ static void ecat_app(ServoDevice *dvc, int valid)
 
     /* Update position command */
 
-    Servo_MoveUpdate(&dvc->axis,
+    if(!PairActive()) Servo_MoveUpdate(&dvc->axis,
                      &dvc->move,
                      valid ? dvc->inputs->CurrentPosition : 0,
                      LocalTime);
 
+}
+
+static void WriteNext(ServoDevice *dvc)
+{
     /* Check motion error */
 
     if (dvc->axis.step == SERVO_OFF)
@@ -651,31 +727,16 @@ static void ecat_app(ServoDevice *dvc, int valid)
     dvc->outputs->AccelerationMrpmS = Servo_CspAccelerationMrpmS(&dvc->axis, &dvc->move);
 }
 
-static void BeforeExchange(ServoDevice *dvc)
+static uint8_t BeforeExchange(ServoDevice *dvc)
 {
-    uint8_t requested;
+    uint8_t requested,cmd;
     dvc->prev_cw=dvc->host_sample.control;
     dvc->prev_step=dvc->axis.step;
     /* Serial requests run in the PDO loop, never in the UART ISR. */
-    switch (HostMonitor_Take(dvc->slot,LocalTime, dvc->motor_enable,
+    cmd=HostMonitor_Take(dvc->slot,LocalTime, dvc->motor_enable,
               dvc->reset_phase != RESET_IDLE || dvc->motor_fault_read || dvc->motor_fault_reset ||
-              dvc->move.request)) {
-    case SP_PLAN: {
-        SpPlan p;
-        uint16_t id = HostMonitor_GetPlan(dvc->slot,&p);
-        if (dvc->axis.step == SERVO_HOLD && dvc->move.armed && !dvc->move.busy &&
-            dvc->axis.target == p.start && !dvc->move.request) {
-            dvc->serial_move_seq = id;
-            dvc->move_peak_error = 0;
-            dvc->move.max_velocity = p.limits[0] / 1000.0f;
-            dvc->move.acceleration = p.limits[1] / 1000.0f;
-            dvc->move.jerk = p.limits[2] / 1000.0f;
-            dvc->move.snap = p.limits[3] / 1000.0f;
-            dvc->move.value = p.value;
-            dvc->move.request = p.kind;
-        }
-        break;
-    }
+              dvc->move.request);
+    switch(cmd) {
     case SP_DISABLE:
         dvc->motor_enable = dvc->motor_fault_reset = dvc->motor_fault_read = 0;
         dvc->reset_phase = RESET_IDLE;
@@ -701,24 +762,102 @@ static void BeforeExchange(ServoDevice *dvc)
         dvc->outputs->ControlWord = 0x0080U;
 
     dvc->requested=requested;
-    HostSample_Begin(dvc);
-    Trace_Begin(dvc);
+    return cmd;
+}
+
+/* Only action bytes cross the send boundary. HostMonitor_Poll cannot
+ * replace the plan while TIM3 owns this cycle. Never defer a stop. */
+static void TakeActions(uint8_t cmd[2])
+{
+    unsigned i;
+    for(i=0;i<2;i++) cmd[i]=BeforeExchange(&axes[i]);
+    if((cmd[0]==SP_SYNC_PLAN)!=(cmd[1]==SP_SYNC_PLAN) ||
+       ((PairActive() || cmd[0]==SP_SYNC_PLAN) &&
+        (axes[0].motor_enable!=1U || axes[1].motor_enable!=1U))) {
+        StopBoth();
+        cmd[0]=cmd[1]=0;
+    }
+}
+
+static int MotionReady(const ServoDevice *d,const SpPlan *p)
+{
+    return d->motor_enable==1U && d->axis.step==SERVO_HOLD &&
+           d->axis.control==15U && d->move.armed && !d->move.busy &&
+           !d->move.request && d->axis.target==p->start &&
+           (d->inputs->StatusWord & 0x006FU)==0x0027U &&
+           d->inputs->CurrentMode==SERVO_CSP;
+}
+
+static void LatchPlan(ServoDevice *d,const SpPlan *p,uint16_t id)
+{
+    d->serial_move_seq=id;
+    d->move_peak_error=0;
+    d->move.max_velocity=p->limits[0]/1000.0f;
+    d->move.acceleration=p->limits[1]/1000.0f;
+    d->move.jerk=p->limits[2]/1000.0f;
+    d->move.snap=p->limits[3]/1000.0f;
+    d->move.value=p->value;
+}
+
+/* Called once after RX, before Servo_Update. No command survives a bad
+ * exchange. Validate both legs before changing either motion request. */
+static void ApplyMotion(const uint8_t cmd[2])
+{
+    unsigned i;
+    SpPlan p[2];
+    uint16_t id[2];
+    if(wkc!=expectedWKC || expectedWKC<=0) return;
+    if(cmd[0]==SP_SYNC_PLAN) {
+        for(i=0;i<2;i++) {
+            id[i]=HostMonitor_GetPlan(i,&p[i]);
+            if(!MotionReady(&axes[i],&p[i])) { StopBoth(); return; }
+        }
+        if(p[0].kind!=p[1].kind || p[0].kind<1 || p[0].kind>3) {
+            StopBoth(); return;
+        }
+        pair.direction=(uint8_t)(p[0].kind-1U);
+        for(i=0;i<2;i++) LatchPlan(&axes[i],&p[i],id[i]);
+        if(!Pair_Start(&pair,LocalTime) && pair.state!=PLAN_ERROR) StopBoth();
+        return;
+    }
+    for(i=0;i<2;i++) {
+        if(cmd[i]!=SP_PLAN) continue;
+        id[i]=HostMonitor_GetPlan(i,&p[i]);
+        if(MotionReady(&axes[i],&p[i])) {
+            LatchPlan(&axes[i],&p[i],id[i]);
+            axes[i].move.request=p[i].kind;
+        }
+    }
 }
 
 static void AfterExchange(ServoDevice *dvc)
 {
     FaultService(dvc,dvc->slot+1U,wkc==expectedWKC,dvc->outputs->ControlWord);
     ecat_app(dvc,wkc==expectedWKC);
+}
+
+static void FinishExchange(ServoDevice *dvc,uint32_t *segments)
+{
+    uint32_t start=DWT->CYCCNT, mark;
+    WriteNext(dvc);
     if ((dvc->prev_step!=SERVO_OFF || dvc->requested) && !dvc->motor_enable)
         RecordDisable(dvc,DisableCause(dvc,wkc,dvc->requested),dvc->prev_cw,dvc->prev_step,wkc);
+    mark=DWT->CYCCNT;
+    segments[SEG_AXIS]+=mark-start;
     HostSample_End(dvc,wkc);
+    if (dvc->slot+1U==SERVO_AXIS_COUNT) HostMonitor_Commit();
+    start=DWT->CYCCNT;
+    segments[SEG_HOST]+=start-mark;
     Trace_End(dvc,wkc);
+    segments[SEG_TRACE]+=DWT->CYCCNT-start;
 }
 
 static void RunPdoCycle(void)
 {
     uint32_t begin = DWT->CYCCNT;
-    uint32_t tx, rx_us, phase;
+    uint32_t tx, rx_us, phase, rx_cycles, elapsed, mark, pairStart;
+    uint32_t segments[SEG_COUNT], post;
+    uint8_t cmd[SERVO_AXIS_COUNT];
     unsigned i;
     static int64 last_dc;
     const uint32_t cycles_per_us = SystemCoreClock / 1000000U;
@@ -726,13 +865,25 @@ static void RunPdoCycle(void)
        even if the task itself took less than a whole period. */
     phase = TIM3->CNT;
     CycleTimeUpdate();
-    for(i=0;i<SERVO_AXIS_COUNT;i++) BeforeExchange(&axes[i]);
+    TakeActions(cmd);
+    mark=DWT->CYCCNT;
+    segments[SEG_CMD]=mark-begin;
+    /* Snapshot the final pair-wide interlock decision, not the earlier candidate. */
+    for(i=0;i<SERVO_AXIS_COUNT;i++) {
+        HostSample_Begin(&axes[i]);
+        Trace_Begin(&axes[i]);
+    }
     ec_send_processdata();
     /* Timestamp the DMA submission call, not the physical wire edge. */
     tx = DWT->CYCCNT;
     ec_pdo_outframe();
     wkc = ec_receive_processdata(PDO_RX_WAIT_US);
-    rx_us = (DWT->CYCCNT - tx) / cycles_per_us;
+    rx_cycles = DWT->CYCCNT - tx;
+    segments[SEG_PREP]=tx-mark;
+    segments[SEG_WIRE]=rx_cycles;
+    if ((tx-begin)/cycles_per_us > tx_prepare_peak_us)
+        tx_prepare_peak_us = (tx-begin)/cycles_per_us;
+    rx_us = rx_cycles / cycles_per_us;
     if (rx_us > rx_max_us) rx_max_us = rx_us;
     if (tx_seen) {
         tx_gap_us = (tx - last_tx_cycles) / cycles_per_us;
@@ -751,9 +902,33 @@ static void RunPdoCycle(void)
         }
         last_dc=ec_DCtime;
     } else last_dc=0;
+    mark=DWT->CYCCNT;
+    ApplyMotion(cmd);
+    post=DWT->CYCCNT-mark;
+    if(segments[SEG_CMD]>cmd_pre_peak_cycles) cmd_pre_peak_cycles=segments[SEG_CMD];
+    if(post>cmd_post_peak_cycles) cmd_post_peak_cycles=post;
+    segments[SEG_CMD]+=post;
+    mark=DWT->CYCCNT;
     for(i=0;i<SERVO_AXIS_COUNT;i++) AfterExchange(&axes[i]);
+    pairStart=DWT->CYCCNT;
+    segments[SEG_AXIS]=pairStart-mark;
+    if(PairActive()) {
+        if(wkc!=expectedWKC || !axes[0].motor_enable || !axes[1].motor_enable)
+            StopBoth();
+        else Pair_Step(&pair,axes[0].inputs->CurrentPosition,axes[1].inputs->CurrentPosition,LocalTime);
+    }
+    segments[SEG_PAIR]=DWT->CYCCNT-pairStart;
+    segments[SEG_HOST]=segments[SEG_TRACE]=0;
+    for(i=0;i<SERVO_AXIS_COUNT;i++) FinishExchange(&axes[i],segments);
     ++print_count;
-    pdo_us = (DWT->CYCCNT - begin) / cycles_per_us;
+    Rt_Cycle(tx, rx_cycles, wkc, expectedWKC, (uint64_t)ec_DCtime, phase, planning_active);
+    elapsed = DWT->CYCCNT - begin;
+    Rt_Finish(elapsed);
+    /* Residual includes Rt_Cycle plus loop and timestamp overhead. */
+    segments[SEG_STATS]=elapsed;
+    for(i=0;i<SEG_STATS;i++) segments[SEG_STATS]-=segments[i];
+    Rt_Segments(segments,elapsed);
+    pdo_us = elapsed / cycles_per_us;
     if (pdo_us > pdo_max_us) pdo_max_us = pdo_us;
     if (pdo_us >= SYNC0TIME) ++pdo_overruns;
     if (phase + pdo_us >= SYNC0TIME) ++pdo_late_count;
@@ -764,31 +939,60 @@ static void RunPdoCycle(void)
 static void PrepareBetweenCycles(ServoDevice *dvc)
 {
     uint32_t begin, mask;
-    if (dvc->motor_enable != 1U || dvc->move.plan_state != PLAN_REQUESTED ||
-        dvc->reset_phase != RESET_IDLE || dvc->motor_fault_read || dvc->motor_fault_reset)
-        return;
-
+    int paired;
+    if(dvc->move.plan_state!=PLAN_REQUESTED) return;
     mask = __get_PRIMASK();
     __disable_irq();
-    if (pdoTimeFlag) {
+    paired=PairActive();
+    if ((paired && (dvc->slot || pair.state!=PLAN_REQUESTED)) ||
+        dvc->motor_enable != 1U || dvc->move.plan_state != PLAN_REQUESTED ||
+        dvc->reset_phase != RESET_IDLE || dvc->motor_fault_read || dvc->motor_fault_reset) {
         __set_PRIMASK(mask);
         return;
     }
+    if(!paired) dvc->move.plan_state=PLAN_CALCULATING;
+    if(paired) pair.state=PLAN_CALCULATING;
     plan_pdos = 0;
     begin = DWT->CYCCNT;
     __DMB();
-    plan_irq_owner = 1;
+    planning_active = 1;
     __set_PRIMASK(mask);
 
-    Servo_PlanCalculate(&dvc->move);
+    if(paired) Pair_Calculate(&pair);
+    else Servo_PlanBuildClaimed(&dvc->move);
 
-    plan_irq_owner = 0;
+    mask = __get_PRIMASK();
+    __disable_irq();
     __DMB();
-    Servo_PlanPublish(&dvc->move);
+    if(paired) Pair_Publish(&pair); else Servo_PlanPublish(&dvc->move);
+    planning_active = 0;
+    __set_PRIMASK(mask);
     plan_us = (DWT->CYCCNT - begin) / (SystemCoreClock / 1000000U);
     if (plan_us > plan_max_us) plan_max_us = plan_us;
 }
 
+
+/* Reserve the tail of each period for TIM3. The second check covers an
+ * update arriving after the slot claim. The interrupt itself stays enabled. */
+static void EndSlot(void)
+{
+    __DMB();
+    foreground_slot=0;
+    __DMB();
+    if(pdoTimeFlag) NVIC_SetPendingIRQ(TIM3_IRQn);
+}
+static int BeginSlot(uint8_t kind,uint32_t guard)
+{
+    if(TIM3->CNT>=SYNC0TIME-guard) return 0;
+    foreground_slot=kind;
+    __DMB();
+    if(pdoTimeFlag || TIM3->CNT>=SYNC0TIME-guard ||
+       (TIM3->SR & TIM_SR_UIF)) {
+        EndSlot();
+        return 0;
+    }
+    return 1;
+}
 
 /* Seed both targets only from fresh feedback. No enables during startup. */
 static void SeedTargets(ServoPDO *ports)
@@ -807,11 +1011,13 @@ void simpletest(char *ifname)
     inOP=(boolean)0;
     printf("\r\n========== SOEM DUAL CSP ==========\r\n");
     if(!ec_init(ifname)) {printf("EtherCAT init failed\r\n"); return;}
+    pair.queue=&pair_queue;
     expectedWKC=EC_ConfigureAxes(ports);
     if(!expectedWKC) goto error;
     for(i=0;i<SERVO_AXIS_COUNT;i++) {
         ServoDevice *d=&axes[i];
         d->slot=i;
+        pair.axis[i]=&d->axis; pair.move[i]=&d->move;
         d->outputs=ports[i].outputs;
         d->inputs=ports[i].inputs;
         Servo_Init(&d->axis);
@@ -898,42 +1104,78 @@ void simpletest(char *ifname)
     printf("Both OP, motor enables OFF\r\n");
     CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
     DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+    Rt_Init(SystemCoreClock,SERVO_PERIOD_US);
     print_count = 0;
     bad_wkc_count = 0;
 
-    pdoTimeFlag = 0;
-
-    while (1)
     {
-        /* Wait for TIM3 cycle */
-
-        if (pdoTimeFlag == 0)
-        {
-            HostMonitor_Poll(LocalTime);
-            for(i=0;i<SERVO_AXIS_COUNT && !pdoTimeFlag;i++)
-                PrepareBetweenCycles(&axes[i]);
-            continue;
-        }
-
+        uint32_t mask=__get_PRIMASK();
+        __disable_irq();
         pdoTimeFlag = 0;
-
-        RunPdoCycle();
-
-        if(print_count>=1000000U/SYNC0TIME) {
+        __DMB();
+        cyclic_irq = 1;
+        __set_PRIMASK(mask);
+    }
+    for (;;) {
+        static uint32_t serviced;
+        uint32_t completed=cycles_done;
+        if(completed!=serviced) {
+            if (BeginSlot(SLOT_SDO, HOST_GUARD_US)) {
+                /* Recheck generation under ownership. ServiceSdo enforces
+                 * its stricter wire budget even when checking timeouts. */
+                serviced=cycles_done;
+                ServiceSdo();
+                EndSlot();
+            } else serviced=completed;
+            for(i=0;i<SERVO_AXIS_COUNT;i++) PrepareBetweenCycles(&axes[i]);
+        }
+        if (BeginSlot(SLOT_HOST,HOST_GUARD_US)) {
+            uint32_t start=DWT->CYCCNT, us;
+            HostMonitor_Poll(LocalTime);
+            us=(DWT->CYCCNT-start)/(SystemCoreClock/1000000U);
+            if(us>host_peak_us) host_peak_us=us;
+            EndSlot();
+        }
+        /* Only immutable samples here. Never hold a foreground slot across
+         * CRC, encoding or USART3 DMA queueing of scope events. */
+        /* One point per loop, multiple passes per ms. TIM3 can preempt
+         * the entire calculation. Never wait for space or starve host I/O. */
+        Pair_FillOne(&pair);
+        HostMonitor_Drain();
+        DrainLog();
+        if(print_count>=1000000U/SYNC0TIME && BeginSlot(SLOT_REPORT,HOST_GUARD_US)) {
+            SpStatus samples[SERVO_AXIS_COUNT];
+            int wk=wkc,bad=bad_wkc_count;
+            uint32_t peak=pdo_max_us,late=pdo_late_count,dc_bad=dc_bad_periods;
+            int32_t delta=(int32_t)dc_period_ns;
+            for(i=0;i<SERVO_AXIS_COUNT;i++) samples[i]=axes[i].host_sample;
             print_count=0;
+            EndSlot();
             printf("WKC=%d/%d bad=%d peak_us=%lu late=%lu DCdt_ns=%ld DCbad=%lu\r\n",
-                   wkc,expectedWKC,bad_wkc_count,(unsigned long)pdo_max_us,
-                   (unsigned long)pdo_late_count,(long)dc_period_ns,(unsigned long)dc_bad_periods);
+                   wk,expectedWKC,bad,(unsigned long)peak,
+                   (unsigned long)late,(long)delta,(unsigned long)dc_bad);
             for(i=0;i<SERVO_AXIS_COUNT;i++) {
-                const SpStatus *v=&axes[i].host_sample;
+                const SpStatus *v=&samples[i];
                 printf("Ax%u valid=%u step=%u CW=%04X SW=%04X TP=%ld AP=%ld mode=%u err=%u/%u busy=%u done=%u\r\n",
                     i+1,(unsigned)!!(v->flags&SP_VALID),(unsigned)v->step,(unsigned)v->control,
                     (unsigned)v->status,(long)v->target,(long)v->actual,(unsigned)v->mode,
                     (unsigned)v->axis_error,(unsigned)v->move_error,
-                    (unsigned)axes[i].move.busy,(unsigned)axes[i].move.done);
+                    (unsigned)!!(v->flags&SP_MOVING),(unsigned)!!(v->flags&SP_DONE));
             }
+            printf("PDO defer=%lu slot=%lu host_max_us=%lu prep_max_us=%lu log_drop=%u\r\n",
+                   (unsigned long)pdo_deferred,(unsigned long)pdo_deferred_slot,
+                   (unsigned long)host_peak_us,(unsigned long)tx_prepare_peak_us,log_dropped);
+            printf("XY left=%lu min_in=%lu low=%lu faults=%lu fault_tick=%lu\r\n",
+                   (unsigned long)pair_queue.available,(unsigned long)pair_queue.minimum,
+                   (unsigned long)pair_queue.low_frames,(unsigned long)pair_queue.faults,
+                   (unsigned long)pair_queue.fault_tick);
+            printf("Scope q=%u/%u peak=%lu full=%lu drop=%lu cancel=%lu queued=%lu dma_err=%lu\r\n",
+                   HostMonitor_Queued(),HOST_SCOPE_DEPTH,(unsigned long)host_scope_diag.peak,
+                   (unsigned long)host_scope_diag.overflows,
+                   (unsigned long)(host_scope_diag.overflow_frames+host_scope_diag.tx_drops),
+                   (unsigned long)host_scope_diag.cancelled,
+                   (unsigned long)host_scope_diag.submitted,(unsigned long)host_tx_errors);
         }
-        ServiceSdo();
     }
 error:
     inOP=(boolean)0;
@@ -1016,84 +1258,29 @@ static void TIM3_Config(uint16_t period,uint16_t prescaler)
 	
 }
 
-/**
-  * @brief  定时器3中断服务函数
-  * @param  无
-  * @retval 无
-  */
-//void TIM3_IRQHandler(void)
-//{
-//	if(TIM_GetITStatus(TIM3,TIM_IT_Update)==SET) //溢出中断
-//	{
-//		app_time_base += SYNC0TIME*1000;
-//		pdoTimeFlag = 1;
-//		if (dorun==0)
-//		{	
-//		  ec_send_processdata();//主站数据发送
-//		  ec_pdo_outframe();
-//		}
-//		else 
-//		{
-//			ecat_app();
-//		}
-//		//LED2=!LED2;
-//		LocalTime+=10;//10ms增量
-//	}
-//	TIM_ClearITPendingBit(TIM3,TIM_IT_Update);  //清除中断标志位
-//}
-
-//TIM3每8ms触发
-//       │
-//       ▼
-//检查故障复位状态
-//       │
-//       ▼
-//设置本周期控制字
-//       │
-//       ▼
-//ec_send_processdata()
-//       │
-//       ▼
-//ec_pdo_outframe()
-//       │
-//       ▼
-//ec_receive_processdata()
-//       │
-//       ▼
-//检查WKC
-//       │
-//       ▼
-//FaultService()
-//       │
-//       ├── 读取0x603F
-//       ├── 处理复位请求
-//       └── 检查复位结果
-//       │
-//       ▼
-//ecat_app()
-//       │
-//       ▼
-//Servo_Update()
-//       │
-//       ▼
-//准备下一周期PDO
+/* A software re-pend drains a deferred release without advancing time twice. */
 void TIM3_IRQHandler(void)
 {
-    if (TIM_GetITStatus(TIM3, TIM_IT_Update) == SET)
-    {
-        TIM_ClearITPendingBit(TIM3, TIM_IT_Update);
-
-        /* Update application time in nanoseconds */
-        app_time_base += SYNC0TIME * 1000ULL;
-
-        LocalTime += SYNC0TIME / 1000U;
-        if (plan_irq_owner) {
-            RunPdoCycle();
-            ++plan_pdos;
-            ++plan_pdos_total;
-        } else {
-            pdoTimeFlag = 1;
+    if (TIM_GetITStatus(TIM3,TIM_IT_Update)==SET) {
+        uint32_t irq_entry=DWT->CYCCNT;
+        TIM_ClearITPendingBit(TIM3,TIM_IT_Update);
+        Rt_Irq(irq_entry,pdoTimeFlag!=0);
+        app_time_base+=SYNC0TIME*1000ULL;
+        LocalTime+=SYNC0TIME/1000U;
+        pdoTimeFlag=1;
+        if(cyclic_irq && foreground_slot) {
+            ++pdo_deferred;
+            pdo_deferred_slot=foreground_slot;
         }
     }
+    if(!cyclic_irq || !pdoTimeFlag || foreground_slot) return;
+    pdoTimeFlag=0;
+    __DMB();
+    RunPdoCycle();
+    if(planning_active) {
+        ++plan_pdos;
+        ++plan_pdos_total;
+    }
+    __DMB();
+    ++cycles_done;
 }
-/************************ (C) COPYRIGHT STMicroelectronics *****END OF FILE****/

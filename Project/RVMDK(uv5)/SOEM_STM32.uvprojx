@@ -798,6 +798,11 @@
               <FilePath>..\..\USER\comm\host_monitor.h</FilePath>
             </File>
             <File>
+              <FileName>rt_stats.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\..\USER\comm\rt_stats.c</FilePath>
+            </File>
+            <File>
               <FileName>master_sdo.c</FileName>
               <FileType>1</FileType>
               <FilePath>..\..\USER\comm\master_sdo.c</FilePath>
@@ -826,6 +831,11 @@
               <FileName>ethercat_master.h</FileName>
               <FileType>5</FileType>
               <FilePath>..\..\USER\ethercat_master.h</FilePath>
+            </File>
+            <File>
+              <FileName>interpolator.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\..\USER\interpolator.c</FilePath>
             </File>
             <File>
               <FileName>servo_control.c</FileName>

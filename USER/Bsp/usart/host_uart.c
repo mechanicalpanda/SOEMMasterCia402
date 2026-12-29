@@ -131,12 +131,18 @@ void HostUart_Poll(void)
     DMA1_Stream3->CR |= DMA_SxCR_EN;
 }
 
+/* TX head, tail and active are exclusively foreground-owned. */
+unsigned HostUart_TxFree(void)
+{
+    return TX_SIZE - (head - tail);
+}
+
 /* Queue the entire frame or reject it. Never overwrite an active transfer. */
 int HostUart_Send(const uint8_t *src, unsigned length)
 {
     uint32_t pos = head & (TX_SIZE-1U);
     uint32_t first = TX_SIZE-pos;
-    if (!length || length > TX_SIZE-(head-tail)) return 0;
+    if (!length || length > HostUart_TxFree()) return 0;
     if (first > length) first = length;
     memcpy(tx+pos, src, first);
     if (first < length) memcpy(tx, src+first, length-first);

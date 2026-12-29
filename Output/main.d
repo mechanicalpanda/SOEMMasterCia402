@@ -45,11 +45,14 @@
 ..\..\output\main.o: ..\..\USER\Bsp\LAN8742A\stm32f429_eth.h
 ..\..\output\main.o: ..\..\USER\soem\osal.h
 ..\..\output\main.o: ..\..\USER\servo_control.h
+..\..\output\main.o: ..\..\USER\interpolator.h
 ..\..\output\main.o: ..\..\USER\profile4.h
 ..\..\output\main.o: ..\..\USER\comm\host_monitor.h
 ..\..\output\main.o: ..\..\..\..\..\QtSoftware\protocol\servo_protocol.h
 ..\..\output\main.o: C:\Keil_v5\ARM\ARMCC\Bin\..\include\stddef.h
 ..\..\output\main.o: ..\..\USER\comm\master_sdo.h
+..\..\output\main.o: ..\..\USER\comm\rt_stats.h
+..\..\output\main.o: ..\..\USER\Bsp/usart/host_uart.h
 ..\..\output\main.o: C:\Keil_v5\ARM\ARMCC\Bin\..\include\string.h
 ..\..\output\main.o: ..\..\USER\soem\ethercattype.h
 ..\..\output\main.o: ..\..\USER\soem\nicdrv.h

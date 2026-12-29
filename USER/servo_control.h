@@ -2,7 +2,7 @@
 #define SERVO_CONTROL_H
 
 #include <stdint.h>
-#include "profile4.h"
+#include "interpolator.h"
 
 /* 1 ms commissioning. Override with 8000U for the previous bench setup. */
 #ifndef SERVO_PERIOD_US
@@ -97,7 +97,7 @@ int Servo_Update(ServoAxis *axis,
                  int32_t position,
                  uint32_t now_ms);
 
-/* Both tasks currently run cooperatively in main, never in TIM3. */
+/* Foreground plans, TIM3 validates and applies commands. */
 typedef enum {
     PLAN_IDLE, PLAN_REQUESTED, PLAN_CALCULATING, PLAN_READY,
     PLAN_RUNNING, PLAN_DONE, PLAN_ERROR
@@ -156,11 +156,61 @@ typedef struct
 int32_t Servo_CspAccelerationMrpmS(const ServoAxis *a, const ServoMove *m);
 int32_t Servo_CspFeedforwardMrpm(const ServoAxis *a, const ServoMove *m);
 
-/* Single producer. Publish only after cyclic ownership returns to main. */
+/* Single producer. Claim and publish atomically with respect to the cyclic ISR. */
 void Servo_PlanCalculate(ServoMove *m);
+void Servo_PlanBuildClaimed(ServoMove *m);
 void Servo_PlanPublish(ServoMove *m);
 /* Cooperative callers (including host simulations). */
 void Servo_PlanPrepare(ServoMove *m);
+
+#define PAIR_CAPACITY 64U
+#define PAIR_PREFILL  32U
+#define PAIR_REFILL   48U
+#define PAIR_LOW      16U
+#define MOVE_ERR_BUFFER 7U
+#if PAIR_LOW >= PAIR_PREFILL || PAIR_PREFILL > PAIR_REFILL || PAIR_REFILL > PAIR_CAPACITY
+#error Invalid trajectory watermarks
+#endif
+
+typedef struct {
+    uint32_t tick, segment;
+    int32_t target[2], accel[2];
+    float rpm[2];
+} PairPoint;
+
+/* Single-core SPSC. Main publishes complete XY points, TIM3 owns tick.
+ * Volatile payload and counters in internal SRAM, no DMA access. */
+typedef struct {
+    volatile PairPoint slot[PAIR_CAPACITY];
+    volatile uint32_t produced;
+    volatile uint32_t available, minimum, low_frames, faults, fault_tick;
+} PairQueue;
+
+/* Coupled CSP: foreground prepares one unsigned path. Only the PDO
+ * owner updates progress, targets, feedforward and the shared settle time. */
+typedef struct {
+    ServoAxis *axis[2];
+    ServoMove *move[2];
+    ServoPlanBuffer path;
+    int32_t delta[2];
+    uint8_t direction; /* 0 line, 1 CCW, 2 CW */
+    CircleGeometry circle;
+    volatile ServoPlanState state;
+    uint32_t started, since;
+    volatile uint32_t tick;
+    PairQueue *queue; /* Attach before OP. NULL for synchronous host simulations. */
+    /* Immutable while filling, even if TIM3 aborts and accepts another request. */
+    double ratio[2];
+    int32_t base[2], end[2];
+    uint8_t circular;
+    uint8_t inside;
+} ServoPair;
+int Pair_Start(ServoPair *g, uint32_t now);
+void Pair_Calculate(ServoPair *g);
+void Pair_Publish(ServoPair *g);
+int Pair_FillOne(ServoPair *g); /* Main only, outside foreground slots. */
+void Pair_Step(ServoPair *g, int32_t x, int32_t y, uint32_t now);
+void Pair_Abort(ServoPair *g, uint8_t error);
 
 /* Position command update */
 void Servo_MoveUpdate(ServoAxis *a,

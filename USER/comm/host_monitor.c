@@ -1,8 +1,16 @@
 #include "host_monitor.h"
 #include "master_sdo.h"
+#include "rt_stats.h"
 #include "Bsp/usart/host_uart.h"
 #include "servo_control.h"
 #include <string.h>
+#if defined(__CC_ARM) || defined(__arm__) || defined(__thumb__)
+#include "stm32f4xx.h"
+#define SCOPE_FENCE() __DMB()
+#else
+#include <stdatomic.h>
+#define SCOPE_FENCE() atomic_thread_fence(memory_order_seq_cst)
+#endif
 
 static SpParser parser;
 static uint32_t last_rx_ms;
@@ -26,13 +34,31 @@ typedef struct {
     SpStatus latest;
     uint16_t divisor, remaining, event_seq, owner, plan_seq;
     uint32_t beat_ms;
-    uint8_t action, awaiting_beat;
+    uint8_t action, awaiting_beat, paired;
     SpMessage previous, saved_sdo, saved_reply;
     int blocked;
     SpPlan plan;
 } HostAxis;
 static HostAxis ports[SERVO_AXIS_COUNT];
 static SpMessage current_sdo;
+
+/* Single producer TIM3, single consumer main. Keep a slot immutable until
+ * tail is released. No IRQ masking, retries or UART work in the producer. */
+typedef struct {
+    SpStatus data[SERVO_AXIS_COUNT];
+    uint32_t generation[SERVO_AXIS_COUNT];
+    uint16_t seq[SERVO_AXIS_COUNT];
+    unsigned mask;
+} ScopeSample;
+static ScopeSample samples[HOST_SCOPE_DEPTH];
+static unsigned due;
+static uint32_t generation[SERVO_AXIS_COUNT];
+volatile HostScopeDiagnostics host_scope_diag;
+
+unsigned HostMonitor_Queued(void)
+{
+    return host_scope_diag.head - host_scope_diag.tail;
+}
 
 uint16_t HostMonitor_GetPlan(unsigned slot, SpPlan *out)
 {
@@ -67,8 +93,8 @@ uint8_t HostMonitor_Take(unsigned slot, uint32_t now, int enabled, int busy)
         return 0;
     }
     if (!enabled && cmd != SP_ENABLE) ports[slot].owner = 0;
-    if (cmd == SP_PLAN) {
-        if (enabled && ports[slot].owner && !busy && !ports[slot].awaiting_beat) return SP_PLAN;
+    if (cmd == SP_PLAN || cmd == SP_SYNC_PLAN) {
+        if (enabled && ports[slot].owner && !busy && !ports[slot].awaiting_beat) return cmd;
         host_diag[slot].reason = DISABLE_REMOTE_CONFLICT;
         return SP_DISABLE;
     }
@@ -127,7 +153,7 @@ static uint8_t check_action(unsigned slot, uint8_t cmd, uint16_t seq)
 
 /* Bind a move to the active enable handshake and its held target.
  * The existing planner still checks travel, duration and following error. */
-static uint8_t accept_plan(unsigned slot, const SpMessage *request)
+static uint8_t validate_plan(unsigned slot, const SpMessage *request, int paired)
 {
     const SpPlan *p = &request->data.plan;
     static const float max_limits[4] = MOVE_MAX_LIMITS;
@@ -137,7 +163,7 @@ static uint8_t accept_plan(unsigned slot, const SpMessage *request)
     if (!ports[slot].owner || p->owner != ports[slot].owner || ports[slot].awaiting_beat || expired(slot, last_rx_ms))
         return SP_BAD_STATE;
     if (ports[slot].plan_seq && request->seq == ports[slot].plan_seq) {
-        if (p->kind != ports[slot].plan.kind || p->start != ports[slot].plan.start || p->value != ports[slot].plan.value ||
+        if (paired != ports[slot].paired || p->kind != ports[slot].plan.kind || p->start != ports[slot].plan.start || p->value != ports[slot].plan.value ||
             memcmp(p->limits,ports[slot].plan.limits,sizeof(ports[slot].plan.limits))) return SP_SEQ_CONFLICT;
         return 0;
     }
@@ -151,15 +177,57 @@ static uint8_t accept_plan(unsigned slot, const SpMessage *request)
         (ports[slot].latest.status & 0x6fU) != 0x27U || ports[slot].latest.control != 15U ||
         ports[slot].latest.target != p->start || ports[slot].latest.error_counts < -4 || ports[slot].latest.error_counts > 4)
         return SP_BAD_STATE;
-    if (p->kind != 1 && p->kind != 2) return SP_RANGE;
-    distance = p->kind == 1 ? p->value : (int64_t)p->value - p->start;
-    if (!distance || distance > MOVE_SINGLE_LIMIT || distance < -MOVE_SINGLE_LIMIT ||
+    if (paired ? p->kind!=paired : (p->kind != 1 && p->kind != 2)) return SP_RANGE;
+    distance = (paired || p->kind == 1) ? p->value : (int64_t)p->value - p->start;
+    if ((!paired && !distance) || distance > MOVE_SINGLE_LIMIT || distance < -MOVE_SINGLE_LIMIT ||
         p->start+distance > INT32_MAX || p->start+distance < INT32_MIN) return SP_RANGE;
     for (i=0;i<4;i++)
         if (p->limits[i] <= 0 || p->limits[i] > (int32_t)(max_limits[i] * 1000.0f)) return SP_RANGE;
-    ports[slot].plan = *p;
+    return 0;
+}
+
+static uint8_t accept_plan(unsigned slot, const SpMessage *request)
+{
+    uint8_t err=validate_plan(slot,request,0);
+    if(err || ports[slot].plan_seq==request->seq) return err;
+    ports[slot].paired=0;
+    ports[slot].plan = request->data.plan;
     ports[slot].plan_seq = request->seq;
     ports[slot].action = SP_PLAN;
+    return 0;
+}
+
+/* Validate both legs before publishing either. Poll and Take are serialized. */
+static uint8_t accept_pair(const SpMessage *r)
+{
+    const SpSync *d=&r->data.sync;
+    SpMessage m;
+    SpPlan plan[2];
+    unsigned i,duplicates=0;
+    uint8_t err;
+    if(r->axis!=1) return SP_BAD_AXIS;
+    if(r->command==SP_CIRCLE && d->direction!=1 && d->direction!=2) return SP_RANGE;
+    if(!d->seq_y || (!d->delta[0] && !d->delta[1])) return SP_RANGE;
+    memset(&m,0,sizeof(m));
+    for(i=0;i<2;i++) {
+        m.seq=i?d->seq_y:r->seq;
+        m.data.plan.kind=1+d->direction;
+        m.data.plan.owner=d->owner[i];
+        m.data.plan.start=d->start[i];
+        m.data.plan.value=d->delta[i];
+        memcpy(m.data.plan.limits,d->limits,sizeof(d->limits));
+        err=validate_plan(i,&m,m.data.plan.kind);
+        if(err) return err;
+        if(ports[i].plan_seq==m.seq) duplicates++;
+        plan[i]=m.data.plan;
+    }
+    if(duplicates) return duplicates==2?0:SP_SEQ_CONFLICT;
+    for(i=0;i<2;i++) {
+        ports[i].paired=plan[i].kind;
+        ports[i].plan=plan[i];
+        ports[i].plan_seq=i?d->seq_y:r->seq;
+        ports[i].action=SP_SYNC_PLAN;
+    }
     return 0;
 }
 
@@ -254,6 +322,12 @@ static void receive(void *context, const SpMessage *request)
             if (!answer.data.error) return; /* completion replies asynchronously */
             answer.type=SP_NACK;
             break;
+        case SP_RT_BEGIN: case SP_RT_2: case SP_RT_3: case SP_RT_4: RT_SEG_CASES: case SP_RT_CLEAR:
+            if (slot || !Rt_Read(request->command,request->seq,answer.data.rt)) {
+                answer.type=SP_NACK;
+                answer.data.error=slot?SP_BAD_AXIS:SP_BAD_STATE;
+            }
+            break;
         case SP_INFO:
             answer.data.info.period_us = SERVO_PERIOD_US;
             answer.data.info.counts_per_rev = (uint32_t)SERVO_CPR;
@@ -264,8 +338,20 @@ static void receive(void *context, const SpMessage *request)
             break;
         case SP_SCOPE:
             answer.data.divisor = request->data.divisor;
-            if (send_message(&answer)) ports[slot].remaining = ports[slot].divisor = request->data.divisor;
+            if (send_message(&answer)) {
+                /* Never deliver a queued event from a previous subscription
+                 * after this ACK, even on an immediate stop/restart. */
+                ++generation[slot];
+                ports[slot].remaining = ports[slot].divisor = request->data.divisor;
+            }
             return;
+        case SP_CIRCLE:
+        case SP_SYNC_PLAN:
+            answer.data.error=accept_pair(request);
+            if(answer.data.error) answer.type=SP_NACK;
+            break;
+        case SP_CIRCLE_QUERY:
+        case SP_SYNC_QUERY:
         case SP_PLAN_QUERY:
             break;
         case SP_PLAN:
@@ -298,6 +384,9 @@ static void receive(void *context, const SpMessage *request)
 
 void HostMonitor_Init(void)
 {
+    due=0;
+    memset(generation,0,sizeof(generation));
+    memset((void *)&host_scope_diag,0,sizeof(host_scope_diag));
     memset(ports,0,sizeof(ports));
     memset((void*)host_diag,0,sizeof(host_diag));
     sp_init(&parser);
@@ -325,16 +414,76 @@ void HostMonitor_Poll(uint32_t now_ms)
 
 void HostMonitor_Publish(unsigned slot, const SpStatus *sample)
 {
-    SpMessage event;
     ports[slot].latest = *sample;
     ports[slot].latest.flags |= SP_CONTROL_AVAILABLE;
     if (ports[slot].owner) ports[slot].latest.flags |= SP_REMOTE;
     if (!ports[slot].divisor || --ports[slot].remaining) return;
     ports[slot].remaining = ports[slot].divisor;
-    event.type = SP_EVENT;
-    event.command = SP_SCOPE;
-    event.axis = (uint8_t)(slot+1);
-    event.seq = ++ports[slot].event_seq;
-    event.data.status = ports[slot].latest;
-    send_message(&event);
+    ++ports[slot].event_seq; /* Preserve sequence gaps on overflow. */
+    due |= 1U<<slot;
+}
+
+void HostMonitor_Commit(void)
+{
+    unsigned i, used, mask=due;
+    uint32_t head;
+    ScopeSample *packet;
+    if (!mask) return;
+    due=0;
+    head=host_scope_diag.head;
+    used=head-host_scope_diag.tail;
+    if (used>=HOST_SCOPE_DEPTH) {
+        ++host_scope_diag.overflows;
+        for (i=0;i<SERVO_AXIS_COUNT;i++)
+            if (mask & (1U<<i)) ++host_scope_diag.overflow_frames;
+        return;
+    }
+    SCOPE_FENCE();
+    packet=&samples[head%HOST_SCOPE_DEPTH];
+    packet->mask=mask;
+    for (i=0;i<SERVO_AXIS_COUNT;i++) {
+        if (!(mask & (1U<<i))) continue;
+        packet->seq[i]=ports[i].event_seq;
+        packet->generation[i]=generation[i];
+        packet->data[i]=ports[i].latest;
+    }
+    if (++used>host_scope_diag.peak) host_scope_diag.peak=used;
+    SCOPE_FENCE();
+    host_scope_diag.head=head+1U;
+}
+
+void HostMonitor_Drain(void)
+{
+    const uint32_t tail=host_scope_diag.tail;
+    const ScopeSample *packet;
+    unsigned i, mask, frames=0;
+    SpMessage event;
+    if (tail==host_scope_diag.head) return;
+    SCOPE_FENCE();
+    packet=&samples[tail%HOST_SCOPE_DEPTH];
+    mask=packet->mask;
+    for (i=0;i<SERVO_AXIS_COUNT;i++) {
+        if (!(mask & (1U<<i))) continue;
+        if (packet->generation[i]!=generation[i]) mask &= ~(1U<<i);
+        else ++frames;
+    }
+    /* Leave room for four replies. Reclaim completed DMA transfers even
+     * during the guard interval. TIM3 can preempt encoding at any time. */
+    if (frames) {
+        HostUart_Poll();
+        if (HostUart_TxFree() < (frames+4U)*SP_MAX_FRAME) return;
+    }
+    event.type=SP_EVENT;
+    event.command=SP_SCOPE;
+    for (i=0;i<SERVO_AXIS_COUNT;i++) {
+        if (!(packet->mask & (1U<<i))) continue;
+        if (!(mask & (1U<<i))) { ++host_scope_diag.cancelled; continue; }
+        event.axis=(uint8_t)(i+1U);
+        event.seq=packet->seq[i];
+        event.data.status=packet->data[i];
+        if (send_message(&event)) ++host_scope_diag.submitted;
+        else ++host_scope_diag.tx_drops;
+    }
+    SCOPE_FENCE();
+    host_scope_diag.tail=tail+1U;
 }
